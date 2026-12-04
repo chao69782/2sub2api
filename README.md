@@ -29,6 +29,8 @@ cp config.example.yaml config.yaml
 
 填写 `auth.password`、`security.master_key`、`security.session_secret` 和 `sub2api.admin_key`。主密钥与会话密钥分别可通过 `openssl rand -base64 32` 和 `openssl rand -base64 48` 生成。容器连接宿主机 Sub2API 时，将 `sub2api.base_url` 改为 `http://host.docker.internal:8080/api/v1`。
 
+`auth.username` 默认为 `admin`，长度为 3–64 位，只允许英文字母、数字、`.`、`_`、`-`，不能包含中文、空格或 `@`。用户名不符合要求时，服务会校验失败并反复重启，处理方法见 [部署文档的用户名排错说明](./DEPLOYMENT.md#管理员用户名校验失败反复重启)。
+
 在项目目录拉取镜像并启动：
 
 ```bash
@@ -54,7 +56,7 @@ docker compose pull workbench
 docker compose up -d --no-build --wait
 ```
 
-Compose 会使用新镜像替换有变更的容器。切换版本时修改 `compose.yaml` 中的镜像标签；同一标签重新发布时也需要先执行 `pull`。更新时保留原 `config.yaml` 和 `data`；包含停机备份的完整更新流程见部署文档。仅修改 `config.yaml` 时使用 `docker compose restart workbench`。
+Compose 会使用新镜像替换有变更的容器。切换版本时修改 `compose.yaml` 中的镜像标签；同一标签重新发布时也需要先执行 `pull`。更新时保留原 `config.yaml` 和 `data`；包含停机备份的完整更新流程见部署文档。修改 `config.yaml` 后，执行 `docker compose up -d --no-build --force-recreate --wait workbench` 重新挂载并加载配置。
 
 管理员会话默认不设置空闲和绝对过期时间。每次有效 API 请求都会续写持久化 Cookie；同一账号可在多台设备同时保持登录。浏览器仍可能清理 Cookie，主动退出登录、修改会话密钥或提升会话版本会使已有会话失效。刷新时遇到网络或服务器错误会重试恢复会话。
 
@@ -66,6 +68,7 @@ Compose 会使用新镜像替换有变更的容器。切换版本时修改 `comp
 
 | 字段 | 用途 |
 | --- | --- |
+| `auth.username` | 管理员用户名，默认 `admin`；3–64 位英文字母、数字、`.`、`_`、`-` |
 | `auth.password` | 工作台登录密码 |
 | `auth.password_hash` | 可选的 Argon2 密码哈希，通过 `pnpm hash-password` 生成；与 `auth.password` 二选一 |
 | `security.master_key` | 32 字节加密主密钥，支持 Base64 或 64 位十六进制编码 |

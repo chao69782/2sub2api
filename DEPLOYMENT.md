@@ -40,6 +40,8 @@ sub2api:
 
 上面只展示需要关注的部分，其余字段保留模板默认值。字符串建议使用引号；单引号字符串中的单引号写成两个单引号。
 
+`auth.username` 默认为 `admin`，必须为 3–64 位英文字母、数字、`.`、`_`、`-`，校验表达式为 `^[A-Za-z0-9._-]+$`。例如 `admin`、`admin_ops`、`ops-01` 均可使用；中文、空格、邮箱地址中的 `@` 或全角标点会导致启动失败。字符串加引号不会放宽用户名限制。
+
 生成主密钥和会话密钥，分别将输出填入 `security.master_key` 和 `security.session_secret`：
 
 ```bash
@@ -159,13 +161,51 @@ docker compose up -d --no-build --wait
 docker compose stop workbench
 docker compose start workbench
 
-# 修改 config.yaml 后重启服务
-docker compose restart workbench
+# 修改 config.yaml 后重新挂载并加载配置
+docker compose up -d --no-build --force-recreate --wait workbench
 ```
 
-修改 `compose.yaml` 后运行 `docker compose up -d --no-build --wait` 应用变更。`restart` 适用于重新读取运行配置，版本更新需要先拉取镜像，再运行 `up` 更新容器。
+`config.yaml` 以单文件绑定挂载到容器。部分编辑器和 `sed -i` 会通过替换文件保存修改，重新创建容器可确保挂载到最新文件。单纯执行 `restart` 不会重新创建挂载，修改配置后统一使用上述 `--force-recreate` 命令。此命令保留宿主机 `config.yaml` 和 `data`。
+
+修改 `compose.yaml` 后运行 `docker compose up -d --no-build --wait` 应用变更；版本更新需要先拉取镜像，再运行 `up` 更新容器。
 
 ## 7. 常见问题
+
+### 管理员用户名校验失败、反复重启
+
+日志包含以下字段时，表示 `auth.username` 不符合格式要求：
+
+```json
+{
+  "code": "invalid_format",
+  "path": ["auth", "username"],
+  "pattern": "/^[A-Za-z0-9._-]+$/"
+}
+```
+
+Compose 配置了 `restart: unless-stopped`，因此校验失败后容器会反复重启、重复输出错误。这是应用启动时的用户名校验错误；`docker compose config --quiet` 只检查 Compose 配置，不能验证应用 YAML 中的用户名。
+
+可以使用以下命令将用户名改为 `admin`，其余密码和密钥保持原值，再重新创建容器：
+
+```bash
+cd /opt/openai-auth-workbench
+sudo sed -i -E 's/^([[:space:]]*)username:.*/\1username: "admin"/' config.yaml
+docker compose up -d --no-build --force-recreate --wait workbench
+docker compose ps
+docker compose logs --since=1m --tail=50 workbench
+```
+
+启动成功后使用 `admin` 和原来的登录密码登录。`docker logs` 默认会包含当前容器的历史日志，排错时使用上面的 `--since=1m` 查看最近输出。
+
+如果修改后仍提示同样错误，确认容器实际挂载的是当前项目的配置文件：
+
+```bash
+docker inspect openai-auth-workbench --format '{{range .Mounts}}{{println .Source " -> " .Destination}}{{end}}'
+```
+
+宿主机 `/opt/openai-auth-workbench/config.yaml` 应挂载到容器的 `/app/config/config.yaml`。排查时只需检查用户名和挂载路径，真实密钥保留在服务器配置中。
+
+### 其他问题
 
 - **配置不存在或校验失败**：确认宿主机 `config.yaml` 是文件、容器可读，四项凭据均已填写，主密钥解码后为 32 字节。只有模板而未填写密钥时，服务会拒绝启动。
 - **无法访问 Sub2API**：检查 `sub2api.base_url` 与 `compose.yaml` 中的 `extra_hosts`，默认已配置 `host.docker.internal:host-gateway`。容器内的 `127.0.0.1` 指向容器自身。

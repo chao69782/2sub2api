@@ -6,6 +6,7 @@ server:
   cookie_secure: false
 
 auth:
+  # 3–64 位，仅允许英文字母、数字、点、下划线和短横线；不能含中文、空格或 @。
   username: "admin"
   # 直接填写登录密码；也可改用 password_hash（通过 pnpm hash-password 生成），二选一。
   password: ""
