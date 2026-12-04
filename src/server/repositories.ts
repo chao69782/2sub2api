@@ -88,7 +88,8 @@ function mapAccount(row: AccountRow): ManagedAccount {
     totpRotatedAt: row.totp_rotated_at,
     totpRotationStatus: row.totp_rotation_job_status,
     totpRotationError: row.totp_rotation_error,
-    totpRotationStep: TOTP_ROTATION_STEPS.find((step) => step.id === row.totp_rotation_step)?.id ?? null,
+    totpRotationStep: ['logout_devices', 'relogin'].includes(row.totp_rotation_step ?? '')
+      ? 'save_secret' : TOTP_ROTATION_STEPS.find((step) => step.id === row.totp_rotation_step)?.id ?? null,
     totpRotationImportStatus: row.totp_rotation_import_status,
     totpRotationImportError: row.totp_rotation_import_error,
     sub2apiAccountName: row.remote_name || row.desired_remote_name || null,
@@ -135,12 +136,12 @@ LEFT JOIN sub2api_links l ON l.account_id = a.id
 LEFT JOIN jobs j ON j.id = (
   SELECT latest.id FROM jobs latest
   WHERE latest.account_id = a.id AND latest.type = 'authorize'
-  ORDER BY latest.created_at DESC LIMIT 1
+  ORDER BY latest.created_at DESC, latest.rowid DESC LIMIT 1
 )
 LEFT JOIN jobs tj ON tj.id = (
   SELECT latest.id FROM jobs latest
   WHERE latest.account_id = a.id AND latest.type = 'rotate_totp'
-  ORDER BY latest.created_at DESC LIMIT 1
+  ORDER BY latest.created_at DESC, latest.rowid DESC LIMIT 1
 )
 LEFT JOIN jobs ta ON ta.id = json_extract(tj.payload_json, '$.authorizationJobId')
 `
@@ -477,6 +478,21 @@ function mapJob(row: JobRow): WorkbenchJob {
 export class JobRepository {
   constructor(private readonly db: WorkbenchDatabase) {}
 
+  latestTotpRotation(accountId: string): WorkbenchJob | null {
+    const row = this.db.prepare(`SELECT * FROM jobs WHERE account_id = ? AND type = 'rotate_totp'
+      ORDER BY created_at DESC, rowid DESC LIMIT 1`).get(accountId) as JobRow | undefined
+    return row ? mapJob(row) : null
+  }
+
+  linkTotpRotationImportRetry(accountId: string, authorizationJobId: string): void {
+    const rotation = this.latestTotpRotation(accountId)
+    if (rotation?.status !== 'completed' || rotation.payload.step !== 'import_sub2api') return
+    const previousId = rotation.payload.authorizationJobId
+    if (typeof previousId === 'string' && this.get(previousId)?.status === 'failed') {
+      this.setTotpRotationStep(rotation.id, 'import_sub2api', authorizationJobId)
+    }
+  }
+
   enqueue(input: { accountId: string; type: JobType; payload?: Record<string, unknown>; runAfter?: string; maxAttempts?: number }): WorkbenchJob {
     const existing = this.db.prepare(`
       SELECT * FROM jobs WHERE account_id = ? AND type = ? AND status IN ('pending', 'running')
@@ -486,10 +502,9 @@ export class JobRepository {
 
     let payload = input.payload ?? {}
     if (input.type === 'rotate_totp') {
-      const previous = this.db.prepare(`SELECT * FROM jobs WHERE account_id = ? AND type = 'rotate_totp'
-        ORDER BY created_at DESC, rowid DESC LIMIT 1`).get(input.accountId) as JobRow | undefined
-      if (previous?.status === 'failed' && mapJob(previous).payload.secretSaved === true) {
-        payload = { ...payload, secretSaved: true }
+      const previous = this.latestTotpRotation(input.accountId)
+      if (previous?.status === 'failed') {
+        payload = { ...payload, secretSaved: previous.payload.secretSaved === true, recoveryRequired: previous.payload.recoveryRequired === true }
       }
     }
     const timestamp = now()
@@ -513,7 +528,12 @@ export class JobRepository {
   }
 
   markTotpRotationSecretSaved(jobId: string): void {
-    this.db.prepare(`UPDATE jobs SET payload_json = json_patch(payload_json, '{"secretSaved":true}'), updated_at = ?
+    this.db.prepare(`UPDATE jobs SET payload_json = json_patch(payload_json, '{"secretSaved":true,"recoveryRequired":false}'), updated_at = ?
+      WHERE id = ? AND type = 'rotate_totp'`).run(now(), jobId)
+  }
+
+  markTotpRotationRecoveryRequired(jobId: string): void {
+    this.db.prepare(`UPDATE jobs SET payload_json = json_patch(payload_json, '{"recoveryRequired":true}'), updated_at = ?
       WHERE id = ? AND type = 'rotate_totp'`).run(now(), jobId)
   }
 

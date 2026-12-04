@@ -322,9 +322,15 @@ export async function buildApp(config: AppConfig, db: WorkbenchDatabase): Promis
     return { account: accounts.get(accountId), remote, usage, proxyId }
   }
 
+  const requiresTotpRecovery = (accountId: string) => {
+    const rotation = jobs.latestTotpRotation(accountId)
+    return rotation?.payload.recoveryRequired === true && rotation.payload.secretSaved !== true
+  }
+
   const runManagedOAuth = async (accountId: string, requestedAccountName?: string) => {
     const account = accounts.get(accountId)
     if (!account) throw new Error('ACCOUNT_NOT_FOUND')
+    if (requiresTotpRecovery(accountId)) throw new ManualActionRequiredError('2FA 尚未恢复，请先继续更换 2FA，再授权导入', 'TOTP_RECOVERY_REQUIRED')
     const secrets = accounts.getSecrets(accountId)
     const started = await beginOAuth(accountId)
     const callbackUrl = await authDriver.authorize({
@@ -579,12 +585,17 @@ export async function buildApp(config: AppConfig, db: WorkbenchDatabase): Promis
     const body = parsed.data
     const account = accounts.get(params.id)
     if (!account) return reply.code(404).send({ code: 'ACCOUNT_NOT_FOUND', message: '账号不存在' })
+    if (requiresTotpRecovery(params.id)) return reply.code(409).send({ code: 'TOTP_RECOVERY_REQUIRED', message: '2FA 尚未恢复，请先继续更换 2FA，再授权导入' })
     accounts.getSecrets(params.id)
     if (body.importOverrides) await validateImportTarget(body.importOverrides)
-    if (body.importOverrides !== undefined) accounts.update(params.id, { importOverrides: body.importOverrides })
-    accounts.setDesiredRemoteName(params.id, body.accountName)
-    const job = jobs.enqueue({ accountId: params.id, type: 'authorize', payload: { accountName: body.accountName, automatic: false }, maxAttempts: 2 })
-    accounts.setOAuthPending(params.id, account.selectedProxyId)
+    const job = db.transaction(() => {
+      if (body.importOverrides !== undefined) accounts.update(params.id, { importOverrides: body.importOverrides })
+      accounts.setDesiredRemoteName(params.id, body.accountName)
+      const queued = jobs.enqueue({ accountId: params.id, type: 'authorize', payload: { accountName: body.accountName, automatic: false }, maxAttempts: 2 })
+      jobs.linkTotpRotationImportRetry(params.id, queued.id)
+      accounts.setOAuthPending(params.id, account.selectedProxyId)
+      return queued
+    })()
     audit(request, 'oauth.auto.queued', 'success', params.id, { jobId: job.id, accountImportOverrides: Boolean(body.importOverrides) })
     return reply.code(202).send({ job })
   })
@@ -638,6 +649,7 @@ export async function buildApp(config: AppConfig, db: WorkbenchDatabase): Promis
           ...secrets,
           pendingTotpSecret: accounts.getPendingTotpSecret(account.id),
           secretSaved: job.payload.secretSaved === true,
+          onRecoveryRequired: () => jobs.markTotpRotationRecoveryRequired(job.id),
           stageSecret: (secret) => accounts.stageTotpSecret(account.id, secret),
           saveSecret: () => db.transaction(() => {
             accounts.promoteStagedTotpSecret(account.id)
@@ -661,9 +673,12 @@ export async function buildApp(config: AppConfig, db: WorkbenchDatabase): Promis
         systemAudit('worker.totp_rotate', 'success', account.id, { authorizationJobId: authorizationJob.id })
       } catch (error) {
         const manual = error instanceof ManualActionRequiredError
-        const code = manual ? error.code : 'TOTP_ROTATION_FAILED'
-        const summary = error instanceof Error ? error.message : '更换 2FA 失败'
-        jobs.fail(job, code, summary, manual ? undefined : retryAt(job))
+        const checkpoint = jobs.get(job.id)!.payload
+        const recoveryRequired = checkpoint.recoveryRequired === true && checkpoint.secretSaved !== true
+        const code = recoveryRequired ? 'TOTP_RECOVERY_REQUIRED' : manual ? error.code : 'TOTP_ROTATION_FAILED'
+        const reason = error instanceof Error ? error.message : '更换 2FA 失败'
+        const summary = recoveryRequired ? `旧 2FA 可能已停用，新 2FA 尚未确认启用；请继续更换 2FA 恢复保护。${reason}` : reason
+        jobs.fail(job, code, summary, recoveryRequired ? new Date(Date.now() + 10_000).toISOString() : manual ? undefined : retryAt(job))
         systemAudit('worker.totp_rotate', 'failed', account.id, { code })
       }
       return

@@ -684,12 +684,15 @@ function totpFactorIds(info: JsonRecord): string[] {
 
 export async function rotateTotpInAuthenticatedSession(
   api: (path: string, body?: JsonRecord) => Promise<MfaApiResponse>,
-  stageSecret: (secret: string) => void
+  stageSecret: (secret: string) => void,
+  onRecoveryRequired?: () => void
 ): Promise<void> {
   const info = await api('/accounts/mfa_info')
   if (info.status !== 200) throw new ManualActionRequiredError(`读取 OpenAI 2FA 状态失败（HTTP ${info.status}）`, 'MFA_INFO_FAILED')
   const existingIds = totpFactorIds(info.json)
   if (existingIds.length > 1) throw new ManualActionRequiredError('账号存在多个验证器，无法确定要替换的 2FA', 'MULTIPLE_TOTP_FACTORS')
+  // Persist before the destructive request: a timeout can still mean it succeeded.
+  onRecoveryRequired?.()
   if (existingIds.length === 1) {
     const disabled = await api('/accounts/mfa/user/disable_in_house', { factor_id: existingIds[0] })
     if (disabled.status >= 400) throw new ManualActionRequiredError(`停用旧 2FA 失败（HTTP ${disabled.status}）`, 'MFA_DISABLE_FAILED')
@@ -724,6 +727,7 @@ interface TotpRotationState {
   secretSaved?: boolean
   stageSecret: (secret: string) => void
   saveSecret: () => string
+  onRecoveryRequired?: () => void
   onStep?: (step: TotpRotationStep) => void
 }
 
@@ -732,56 +736,31 @@ interface TotpRotationSession {
   api: (path: string, body?: JsonRecord, method?: 'GET' | 'POST') => Promise<MfaApiResponse>
 }
 
-export async function rotateTotpWithSessionReset(
+export async function rotateTotpWithLogin(
   input: TotpRotationState,
   login: (totpSecret: string) => Promise<TotpRotationSession>
 ): Promise<void> {
+  if (input.secretSaved) return
   let session: TotpRotationSession | null = null
-  let loginSecret = input.totpSecret
   let recoveringActivatedSecret = false
   input.onStep?.('login')
   if (input.pendingTotpSecret) {
     try {
       session = await login(input.pendingTotpSecret)
-      loginSecret = input.pendingTotpSecret
       recoveringActivatedSecret = session.mfaVerified
     } catch (error) {
       if (!(error instanceof ManualActionRequiredError && error.code === 'MFA_VERIFICATION_FAILED')) throw error
     }
   }
-  session ??= await login(loginSecret)
-  if (!input.secretSaved) {
-    input.onStep?.('rotate_totp')
-    if (!recoveringActivatedSecret) await rotateTotpInAuthenticatedSession(session.api, input.stageSecret)
-    input.onStep?.('save_secret')
-    loginSecret = input.saveSecret()
-  }
-  input.onStep?.('logout_devices')
-  const activeSessions = await session.api('/accounts/sessions').catch(() => null)
-  const sessionInfo = asRecord(activeSessions?.json)
-  const devices = sessionInfo.devices
-  // A single listed device is this authenticated session; keep it for the import.
-  if (activeSessions?.status === 200 && sessionInfo.show_session_manager !== false &&
-    Array.isArray(devices) && devices.length === 1 &&
-    devices[0] !== null && typeof devices[0] === 'object' && !Array.isArray(devices[0])) return
-  // If the device list is unavailable, retain the existing logout-and-login flow.
-  // Matches ChatGPT's Security > Active sessions action, including the current session.
-  const loggedOut = await session.api('/accounts/logout_all', undefined, 'POST')
-  if (loggedOut.status < 200 || loggedOut.status >= 300) {
-    throw new ManualActionRequiredError(`新 2FA 已保存，但退出所有登录设备失败（HTTP ${loggedOut.status}），未继续授权导入`, 'CHATGPT_LOGOUT_ALL_FAILED')
-  }
-  input.onStep?.('relogin')
-  try {
-    await login(loginSecret)
-  } catch (error) {
-    const message = `新 2FA 已保存并已提交退出所有设备，但重新登录失败，未继续授权导入：${error instanceof Error ? error.message : '未知错误'}`
-    if (error instanceof ManualActionRequiredError) throw new ManualActionRequiredError(message, error.code)
-    throw new Error(message)
-  }
+  session ??= await login(input.totpSecret)
+  input.onStep?.('rotate_totp')
+  if (!recoveringActivatedSecret) await rotateTotpInAuthenticatedSession(session.api, input.stageSecret, input.onRecoveryRequired)
+  input.onStep?.('save_secret')
+  input.saveSecret()
 }
 
 export async function rotateTotpWithSentinel(input: Omit<ProtocolAuthInput, 'authUrl'> & TotpRotationState): Promise<void> {
-  await rotateTotpWithSessionReset(input, async (totpSecret) => {
+  await rotateTotpWithLogin(input, async (totpSecret) => {
     const session = await loginChatGpt({ ...input, totpSecret })
     return {
       mfaVerified: session.mfaVerified,

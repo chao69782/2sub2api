@@ -4,12 +4,14 @@ export const TOTP_ROTATION_STEPS: ReadonlyArray<{ id: TotpRotationStep; label: s
   { id: 'login', label: '登录账号' },
   { id: 'rotate_totp', label: '更换并确认 2FA' },
   { id: 'save_secret', label: '保存新密钥' },
-  { id: 'logout_devices', label: '检查设备，按需全部退出' },
-  { id: 'relogin', label: '按需重新登录' },
   { id: 'import_sub2api', label: '授权并导入 Sub2API' }
 ]
 
 export type RotationStepStatus = 'pending' | 'waiting' | 'running' | 'completed' | 'failed'
+
+export function totpRotationRetryMode(account: Pick<ManagedAccount, 'totpRotationStatus' | 'totpRotationStep'>): 'authorize' | 'rotate_totp' {
+  return account.totpRotationStatus === 'completed' && account.totpRotationStep === 'import_sub2api' ? 'authorize' : 'rotate_totp'
+}
 
 export function totpRotationProgress(account: Pick<ManagedAccount,
   'totpRotationStep' | 'totpRotationStatus' | 'totpRotationError' | 'totpRotationImportStatus' | 'totpRotationImportError'>) {
@@ -27,7 +29,7 @@ export function totpRotationProgress(account: Pick<ManagedAccount,
     status,
     error,
     importing,
-    summary: complete ? '全部步骤已完成（6/6）' : `步骤 ${index + 1}/6 · ${label}：${prefix}`,
+    summary: complete ? `全部步骤已完成（${TOTP_ROTATION_STEPS.length}/${TOTP_ROTATION_STEPS.length}）` : `步骤 ${index + 1}/${TOTP_ROTATION_STEPS.length} · ${label}：${prefix}`,
     steps: TOTP_ROTATION_STEPS.map((step, stepIndex) => ({
       ...step,
       status: (stepIndex < index ? 'completed' : stepIndex === index ? status : 'pending') as RotationStepStatus

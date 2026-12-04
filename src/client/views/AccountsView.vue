@@ -405,8 +405,8 @@
                     <button
                       type="button"
                       class="icon-btn h-8 w-8"
-                      title="更换 2FA、退出设备并导入 Sub2API"
-                      aria-label="更换 2FA、退出设备并导入 Sub2API"
+                      title="更换 2FA 并导入 Sub2API"
+                      aria-label="更换 2FA 并导入 Sub2API"
                       :disabled="rotationInProgress(account)"
                       @click="openAuthorization(account, 'rotate_totp')"
                     >
@@ -514,10 +514,11 @@
           <button
             type="button"
             class="btn btn-primary btn-sm"
+            :disabled="rotationInProgress(inspectedAccount)"
             @click="retryFromDrawer(inspectedAccount)"
           >
             <Bot :size="14" />
-            <span>重新自动授权</span>
+            <span>{{ totpRotationRetryMode(inspectedAccount) === 'rotate_totp' ? '继续更换 2FA' : '重新自动授权' }}</span>
           </button>
         </div>
       </template>
@@ -571,6 +572,7 @@ import {
   X
 } from 'lucide-vue-next'
 import { displayHealthStatus, isSchedulingPaused } from '../../shared/account-status'
+import { totpRotationRetryMode } from '../../shared/totp-rotation'
 import type { AccountUsageSummary, HealthStatus, ManagedAccount, RuntimeSettings } from '../../shared/types'
 import { api } from '../api'
 import AccountAuthModal from '../components/accounts/AccountAuthModal.vue'
@@ -905,7 +907,7 @@ function openRotationDrawer(account: ManagedAccount) {
 
 function retryFromDrawer(account: ManagedAccount) {
   drawerOpen.value = false
-  void openAuthorization(account, 'authorize')
+  void openAuthorization(account, totpRotationRetryMode(account))
 }
 
 function askDelete(account: ManagedAccount) {

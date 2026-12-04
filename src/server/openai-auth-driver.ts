@@ -41,6 +41,7 @@ export class OpenAIAuthDriver {
     secretSaved?: boolean
     stageSecret: (secret: string) => void
     saveSecret: () => string
+    onRecoveryRequired?: () => void
     onStep?: (step: TotpRotationStep) => void
   }): Promise<void> {
     if (this.busy) throw new Error('AUTH_BROWSER_BUSY')

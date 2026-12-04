@@ -40,7 +40,7 @@
               集中管控凭据、<br />自动化 OAuth 授权与健康调度
             </h1>
             <p class="max-w-md text-sm leading-6 text-ink-secondary">
-              面向管理员的一体化授权与凭据工作台，支持批量账号导入、六步 2FA 密钥轮换、用量窗口监控与托管重授权。
+              面向管理员的一体化授权与凭据工作台，支持批量账号导入、四步 2FA 密钥轮换、用量窗口监控与托管重授权。
             </p>
           </div>
 
@@ -167,8 +167,8 @@ const features = [
   },
   {
     icon: KeyRound,
-    title: '六步 2FA 轮换与托管重授权',
-    description: '自动检测设备、按需登出并无缝导入 Sub2API，完整追踪每个任务执行节点。'
+    title: '四步 2FA 轮换与托管重授权',
+    description: '更换并保存新密钥后自动授权导入 Sub2API，完整追踪每个任务执行节点。'
   },
   {
     icon: Activity,

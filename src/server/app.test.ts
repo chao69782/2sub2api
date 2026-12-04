@@ -7,7 +7,7 @@ import type { AppConfig } from './config.js'
 import { SecretCipher } from './crypto.js'
 import { openDatabase, type WorkbenchDatabase } from './db.js'
 import { buildApp, buildModelRestrictionMapping, buildSub2apiCredentialsUpdate, buildSub2apiEmailCredentialUpdate, estimateAccountUsageAvailability, resolveAccountImportDefaults } from './app.js'
-import { AccountRepository } from './repositories.js'
+import { AccountRepository, JobRepository } from './repositories.js'
 import { Sub2APIClient, Sub2APIError } from './sub2api.js'
 import { ManualActionRequiredError, OpenAIAuthDriver } from './openai-auth-driver.js'
 
@@ -403,7 +403,7 @@ describe('account operations', () => {
     { linked: false, importFails: true, profile: 'existing' },
     { linked: true, importFails: false, profile: 'global' }
   ])('imports with the selected configuration only after persisting the confirmed new 2FA: %j', async ({ linked, importFails, profile }) => {
-    vi.useFakeTimers({ toFake: ['setTimeout', 'setInterval', 'clearTimeout', 'clearInterval'] })
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'setInterval', 'clearTimeout', 'clearInterval'] })
     const { app, db, headers, repository, account: existing, remote, setSchedulable } = await setup()
     const account = linked ? existing : repository.create({ email: 'new-rotation@example.com', password: 'password', totpSecret: 'JBSWY3DPEHPK3PXP' })
     const newSecret = 'JBSWY3DPEHPK3PXPJBSWY3DP'
@@ -421,22 +421,18 @@ describe('account operations', () => {
         input.onStep?.(step)
         expect(repository.get(account.id)?.totpRotationStep).toBe(step)
       }
+      input.onRecoveryRequired?.()
       input.stageSecret(newSecret)
       expect(repository.getSecrets(account.id).totpSecret).toBe('JBSWY3DPEHPK3PXP')
       events.push('confirmed')
       input.onStep?.('save_secret')
       expect(input.saveSecret()).toBe(newSecret)
       expect(repository.getPendingTotpSecret(account.id)).toBeNull()
-      for (const step of ['logout_devices', 'relogin'] as const) {
-        input.onStep?.(step)
-        expect(repository.get(account.id)?.totpRotationStep).toBe(step)
-        expect(repository.getSecrets(account.id).totpSecret).toBe(newSecret)
-      }
     })
     vi.spyOn(Sub2APIClient.prototype, 'listOpenAIAccounts').mockResolvedValue({ items: [remote], total: 1 })
     vi.spyOn(Sub2APIClient.prototype, 'listGroups').mockResolvedValue([{ id: 12, name: 'OpenAI 分组', platform: 'openai' }])
     vi.spyOn(Sub2APIClient.prototype, 'listProxies').mockResolvedValue(profile === 'custom' ? [{ id: 9, name: '固定代理', status: 'active' }] : [])
-    vi.spyOn(Sub2APIClient.prototype, 'generateOpenAIAuthUrl').mockImplementation(async () => {
+    const generateAuthUrl = vi.spyOn(Sub2APIClient.prototype, 'generateOpenAIAuthUrl').mockImplementation(async () => {
       expect(repository.getSecrets(account.id).totpSecret).toBe(newSecret)
       expect(repository.getPendingTotpSecret(account.id)).toBeNull()
       events.push('oauth-start')
@@ -476,6 +472,17 @@ describe('account operations', () => {
     if (importFails) {
       expect(create).not.toHaveBeenCalled()
       expect(apply).not.toHaveBeenCalled()
+      generateAuthUrl.mockResolvedValue({ auth_url: 'https://auth.openai.com/authorize?state=retry-rotation', session_id: 'retry-oauth' })
+      authorize.mockResolvedValue('http://localhost:1455/auth/callback?code=retry-code&state=retry-rotation')
+      const retry = await app.inject({ method: 'POST', url: `/api/accounts/${account.id}/authorize/auto`, headers, payload: { accountName } })
+      expect(retry.statusCode).toBe(202)
+      expect(repository.get(account.id)?.totpRotationImportStatus).toBe('pending')
+      const rotation = new JobRepository(db).latestTotpRotation(account.id)!
+      expect(rotation.payload.authorizationJobId).toBe(retry.json().job.id)
+      await vi.advanceTimersByTimeAsync(2000)
+      expect(repository.get(account.id)).toMatchObject({ totpRotationStatus: 'completed', totpRotationImportStatus: 'completed' })
+      expect(rotated).toHaveBeenCalledTimes(1)
+      expect(repository.getSecrets(account.id).totpSecret).toBe(newSecret)
     } else {
       expect(repository.get(account.id)?.sub2apiAccountId).toBe(imported.id)
       expect(update).toHaveBeenCalledWith(imported.id, expect.objectContaining({
@@ -520,10 +527,10 @@ describe('account operations', () => {
   })
 
   it('does not queue an import when the 2FA workflow fails', async () => {
-    vi.useFakeTimers({ toFake: ['setTimeout', 'setInterval', 'clearTimeout', 'clearInterval'] })
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'setInterval', 'clearTimeout', 'clearInterval'] })
     const { app, db, headers, repository, account, remote } = await setup()
     vi.spyOn(Sub2APIClient.prototype, 'listOpenAIAccounts').mockResolvedValue({ items: [remote], total: 1 })
-    vi.spyOn(OpenAIAuthDriver.prototype, 'rotateTotp').mockRejectedValue(new ManualActionRequiredError('退出所有设备失败', 'CHATGPT_LOGOUT_ALL_FAILED'))
+    vi.spyOn(OpenAIAuthDriver.prototype, 'rotateTotp').mockRejectedValue(new ManualActionRequiredError('登录触发安全验证', 'OPENAI_SECURITY_CHALLENGE'))
     const authorize = vi.spyOn(OpenAIAuthDriver.prototype, 'authorize')
     await app.inject({ method: 'POST', url: `/api/accounts/${account.id}/totp/rotate`, headers })
     await vi.advanceTimersByTimeAsync(2000)
@@ -533,45 +540,85 @@ describe('account operations', () => {
     expect(authorize).not.toHaveBeenCalled()
   })
 
-  it.each(['logout_devices', 'relogin'] as const)('retains the saved secret after %s fails and resumes without rotating again', async (failedStep) => {
-    vi.useFakeTimers({ toFake: ['setTimeout', 'setInterval', 'clearTimeout', 'clearInterval'] })
+  it.each(['logout_devices', 'relogin'])('resumes a legacy failure at %s with the saved secret', async (legacyStep) => {
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'setInterval', 'clearTimeout', 'clearInterval'] })
     const { app, db, headers, repository, account, remote } = await setup()
+    const jobs = new JobRepository(db)
     const newSecret = 'JBSWY3DPEHPK3PXPJBSWY3DP'
+    const old = jobs.enqueue({ accountId: account.id, type: 'rotate_totp', payload: { step: legacyStep } })
+    repository.stageTotpSecret(account.id, newSecret)
+    repository.promoteStagedTotpSecret(account.id)
+    jobs.markTotpRotationSecretSaved(old.id)
+    jobs.fail(old, 'LEGACY_SESSION_RESET_FAILED', '旧版本后续步骤失败')
+    expect(repository.get(account.id)?.totpRotationStep).toBe('save_secret')
     vi.spyOn(Sub2APIClient.prototype, 'listOpenAIAccounts').mockResolvedValue({ items: [remote], total: 1 })
-    const rotated = vi.spyOn(OpenAIAuthDriver.prototype, 'rotateTotp').mockImplementationOnce(async (input) => {
-      expect(input.secretSaved).toBe(false)
-      input.stageSecret(newSecret)
-      input.onStep?.('save_secret')
-      expect(input.saveSecret()).toBe(newSecret)
-      input.onStep?.(failedStep)
-      throw new ManualActionRequiredError('新 2FA 已保存，后续步骤失败', 'SESSION_RESET_FAILED')
-    }).mockImplementationOnce(async (input) => {
+    const rotated = vi.spyOn(OpenAIAuthDriver.prototype, 'rotateTotp').mockImplementation(async (input) => {
       expect(input.secretSaved).toBe(true)
       expect(input.totpSecret).toBe(newSecret)
       expect(input.pendingTotpSecret).toBeNull()
-      input.onStep?.('login')
-      input.onStep?.('logout_devices')
-      input.onStep?.('relogin')
     })
-    const queued = await app.inject({ method: 'POST', url: `/api/accounts/${account.id}/totp/rotate`, headers })
-    await vi.advanceTimersByTimeAsync(2000)
-    expect(repository.get(account.id)).toMatchObject({ totpRotationStatus: 'failed', totpRotationStep: failedStep })
-    expect(repository.getSecrets(account.id).totpSecret).toBe(newSecret)
-    expect(repository.getPendingTotpSecret(account.id)).toBeNull()
-    const failedJob = db.prepare('SELECT payload_json FROM jobs WHERE id = ?').get(queued.json().job.id) as { payload_json: string }
-    expect(JSON.parse(failedJob.payload_json)).toMatchObject({ secretSaved: true, step: failedStep })
-    expect(failedJob.payload_json).not.toContain(newSecret)
-    expect(db.prepare("SELECT COUNT(*) AS count FROM jobs WHERE account_id = ? AND type = 'authorize'").get(account.id)).toEqual({ count: 0 })
     const retry = await app.inject({ method: 'POST', url: `/api/accounts/${account.id}/totp/rotate`, headers })
     expect(retry.json().job.payload.secretSaved).toBe(true)
     await vi.advanceTimersByTimeAsync(2000)
-    expect(rotated).toHaveBeenCalledTimes(2)
+    expect(rotated).toHaveBeenCalledTimes(1)
     expect(repository.get(account.id)).toMatchObject({ totpRotationStatus: 'completed', totpRotationStep: 'import_sub2api', totpRotationImportStatus: 'pending' })
     expect(repository.getSecrets(account.id).totpSecret).toBe(newSecret)
   })
 
+  it('automatically recovers an interrupted activation and blocks ordinary authorization until the secret is saved', async () => {
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'setInterval', 'clearTimeout', 'clearInterval'] })
+    const { app, db, headers, repository, account, remote } = await setup()
+    const jobs = new JobRepository(db)
+    const newSecret = 'JBSWY3DPEHPK3PXPJBSWY3DP'
+    vi.spyOn(Sub2APIClient.prototype, 'listOpenAIAccounts').mockResolvedValue({ items: [remote], total: 1 })
+    const rotated = vi.spyOn(OpenAIAuthDriver.prototype, 'rotateTotp').mockImplementationOnce(async (input) => {
+      input.onStep?.('rotate_totp')
+      input.onRecoveryRequired?.()
+      input.stageSecret(newSecret)
+      throw new ManualActionRequiredError('激活响应中断', 'MFA_ACTIVATE_FAILED')
+    }).mockImplementationOnce(async (input) => {
+      expect(input.pendingTotpSecret).toBe(newSecret)
+      expect(input.secretSaved).toBe(false)
+      input.onStep?.('save_secret')
+      expect(input.saveSecret()).toBe(newSecret)
+    })
+    const queued = await app.inject({ method: 'POST', url: `/api/accounts/${account.id}/totp/rotate`, headers })
+    const jobId = queued.json().job.id
+    await vi.advanceTimersByTimeAsync(2000)
+    expect(jobs.get(jobId)).toMatchObject({ status: 'pending', attempts: 1, errorCode: 'TOTP_RECOVERY_REQUIRED', payload: { recoveryRequired: true } })
+    expect(repository.get(account.id)?.totpRotationError).toContain('旧 2FA 可能已停用')
+    expect(repository.getSecrets(account.id).totpSecret).not.toBe(newSecret)
+    const denied = await app.inject({ method: 'POST', url: `/api/accounts/${account.id}/authorize/auto`, headers, payload: { accountName: 'retry' } })
+    expect(denied.statusCode).toBe(409)
+    expect(denied.json().code).toBe('TOTP_RECOVERY_REQUIRED')
+    expect(db.prepare("SELECT COUNT(*) AS count FROM jobs WHERE account_id = ? AND type = 'authorize'").get(account.id)).toEqual({ count: 0 })
+    await vi.advanceTimersByTimeAsync(10_000)
+    expect(rotated).toHaveBeenCalledTimes(2)
+    expect(jobs.get(jobId)).toMatchObject({ status: 'completed', payload: { secretSaved: true, recoveryRequired: false } })
+    expect(repository.getSecrets(account.id).totpSecret).toBe(newSecret)
+    expect(repository.get(account.id)).toMatchObject({ totpRotationImportStatus: 'pending' })
+  })
+
+  it('keeps recovery required after retries are exhausted and carries it into a manual retry', async () => {
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'setInterval', 'clearTimeout', 'clearInterval'] })
+    const { app, db, headers, repository, account, remote } = await setup()
+    const jobs = new JobRepository(db)
+    vi.spyOn(Sub2APIClient.prototype, 'listOpenAIAccounts').mockResolvedValue({ items: [remote], total: 1 })
+    const rotated = vi.spyOn(OpenAIAuthDriver.prototype, 'rotateTotp').mockImplementationOnce(async (input) => {
+      input.onRecoveryRequired?.()
+      throw new ManualActionRequiredError('创建新验证器失败', 'MFA_ENROLL_FAILED')
+    }).mockRejectedValue(new ManualActionRequiredError('需要邮箱验证', 'EMAIL_VERIFICATION_REQUIRED'))
+    const queued = await app.inject({ method: 'POST', url: `/api/accounts/${account.id}/totp/rotate`, headers })
+    await vi.advanceTimersByTimeAsync(12_000)
+    expect(rotated).toHaveBeenCalledTimes(2)
+    expect(jobs.get(queued.json().job.id)).toMatchObject({ status: 'failed', attempts: 2, payload: { recoveryRequired: true } })
+    expect(repository.get(account.id)?.totpRotationError).toContain('新 2FA 尚未确认启用')
+    const retried = await app.inject({ method: 'POST', url: `/api/accounts/${account.id}/totp/rotate`, headers })
+    expect(retried.json().job.payload).toMatchObject({ recoveryRequired: true, secretSaved: false })
+  })
+
   it.each([true, false])('preserves manual pause=%s after reauthorization', async (paused) => {
-    vi.useFakeTimers({ toFake: ['setTimeout', 'setInterval', 'clearTimeout', 'clearInterval'] })
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'setInterval', 'clearTimeout', 'clearInterval'] })
     const { app, headers, repository, account, remote, setSchedulable } = await setup()
     repository.setSchedulingPaused(account.id, paused)
     repository.syncRemote(account.id, { id: remote.id, name: remote.name, schedulable: false })

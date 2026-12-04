@@ -5,7 +5,7 @@ import type { ChromeHttpResponse } from './chrome-http.js'
 import * as sentinel from './sentinel-client.js'
 import { createFingerprintSession } from './browser-fingerprint.js'
 import { CookieJar } from './cookie-jar.js'
-import { authorizeWithSentinel, finishChatGptOAuth, rotateTotpInAuthenticatedSession, rotateTotpWithSentinel, rotateTotpWithSessionReset, startChatGptLogin } from './openai-protocol-auth.js'
+import { authorizeWithSentinel, finishChatGptOAuth, rotateTotpInAuthenticatedSession, rotateTotpWithSentinel, rotateTotpWithLogin, startChatGptLogin } from './openai-protocol-auth.js'
 import { ManualActionRequiredError } from './openai-auth-errors.js'
 import type { TotpRotationStep } from '../shared/types.js'
 
@@ -182,27 +182,20 @@ describe('password login from the inbox page', () => {
       if (url === 'https://chatgpt.com/api/auth/session') {
         return authResponse(200, { accessToken: 'test-web-token', user: { email } })
       }
-      if (url.endsWith('/accounts/sessions')) {
-        return authResponse(200, { devices: [{ session_id: 'current' }, { session_id: 'other' }] })
-      }
-      if (url.endsWith('/accounts/logout_all')) {
-        events.push('logout')
-        return authResponse(204, {})
-      }
       throw new Error(`Unexpected request: ${url}`)
     })
 
     try {
       const credentials = { email, password: 'test-password', totpSecret: 'JBSWY3DPEHPK3PXP', session: createFingerprintSession(email, null, 'macOS') }
       const login = entry === 'rotate'
-        ? rotateTotpWithSentinel({ ...credentials, secretSaved: true, stageSecret: vi.fn(), saveSecret: vi.fn() })
+        ? rotateTotpWithSentinel({ ...credentials, pendingTotpSecret: credentials.totpSecret, stageSecret: vi.fn(), saveSecret: () => credentials.totpSecret })
         : authorizeWithSentinel({ ...credentials, authUrl })
       const loginSteps = [...(entry === 'rotate' ? ['chatgpt-login'] : []), 'email', 'password-page']
       if (challenge !== 'password_unavailable') loginSteps.push('password-verify')
       if (challenge === 'none' || challenge === 'after_totp') loginSteps.push('2fa')
       if (challenge === 'none') {
         await expect(login).resolves.toBe(entry === 'rotate' ? undefined : callback)
-        expect(events).toEqual(entry === 'rotate' ? [...loginSteps, 'logout', ...loginSteps] : loginSteps)
+        expect(events).toEqual(loginSteps)
       } else {
         await expect(login).rejects.toMatchObject({ code: 'EMAIL_VERIFICATION_REQUIRED' })
         expect(events).toEqual(loginSteps)
@@ -213,192 +206,125 @@ describe('password login from the inbox page', () => {
   })
 })
 
-describe('2FA rotation with device logout', () => {
+describe('2FA rotation without device logout', () => {
   const oldSecret = 'JBSWY3DPEHPK3PXP'
   const newSecret = 'JBSWY3DPEHPK3PXPJBSWY3DP'
 
-  function rotationSession(events: string[], logoutStatus = 200, devices: unknown[] = [{ session_id: 'current' }, { session_id: 'other' }]) {
+  function rotationSession(events: string[]) {
     const responses = [
       { status: 200, json: { factors: { totp: [{ id: 'old-factor' }] } } },
       { status: 200, json: {} },
       { status: 200, json: { session_id: 'new-session', secret: newSecret } },
       { status: 200, json: {} },
-      { status: 200, json: { mfa_enabled_v2: true, factors: { totp: [{ id: 'new-factor' }] } } },
-      { status: 200, json: { devices } },
-      { status: logoutStatus, json: {} }
+      { status: 200, json: { mfa_enabled_v2: true, factors: { totp: [{ id: 'new-factor' }] } } }
     ]
     return {
       mfaVerified: true,
-      api: vi.fn(async (path: string) => { events.push(path); return responses.shift()! })
+      api: vi.fn(async (path: string) => {
+        events.push(path)
+        const response = responses.shift()
+        if (!response) throw new Error(`Unexpected request: ${path}`)
+        return response
+      })
     }
   }
 
-  it('rotates and saves the new secret before logout, then logs in with the saved secret', async () => {
+  it('saves the confirmed secret without querying devices, logging out, or logging in again', async () => {
     const events: string[] = []
     const session = rotationSession(events)
-    const fresh = { mfaVerified: true, api: vi.fn() }
-    const login = vi.fn(async (_secret: string) => { events.push('login'); return events.length === 1 ? session : fresh })
+    const login = vi.fn(async (_secret: string) => { events.push('login'); return session })
     const progress: TotpRotationStep[] = []
-    await rotateTotpWithSessionReset({
+    await rotateTotpWithLogin({
       totpSecret: oldSecret, onStep: (step) => progress.push(step),
+      onRecoveryRequired: () => events.push('recovery-checkpoint'),
       stageSecret: (secret) => { expect(secret).toBe(newSecret); events.push('stage') },
       saveSecret: () => { events.push('save'); return newSecret }
     }, login)
-    expect(progress).toEqual(['login', 'rotate_totp', 'save_secret', 'logout_devices', 'relogin'])
-    expect(login.mock.calls.map(([secret]) => secret)).toEqual([oldSecret, newSecret])
-    expect(session.api).toHaveBeenLastCalledWith('/accounts/logout_all', undefined, 'POST')
-    expect(fresh.api).not.toHaveBeenCalled()
+    expect(progress).toEqual(['login', 'rotate_totp', 'save_secret'])
+    expect(login.mock.calls).toEqual([[oldSecret]])
     expect(events).toEqual([
-      'login', '/accounts/mfa_info', '/accounts/mfa/user/disable_in_house', '/accounts/mfa/enroll',
-      'stage', '/accounts/mfa/user/activate_enrollment', '/accounts/mfa_info', 'save', '/accounts/sessions', '/accounts/logout_all', 'login'
+      'login', '/accounts/mfa_info', 'recovery-checkpoint', '/accounts/mfa/user/disable_in_house',
+      '/accounts/mfa/enroll', 'stage', '/accounts/mfa/user/activate_enrollment', '/accounts/mfa_info', 'save'
     ])
   })
 
-  it('saves the confirmed new secret and skips logout and re-login when only one device is listed', async () => {
-    const events: string[] = []
-    const session = rotationSession(events, 200, [{ session_id: 'only-device' }])
-    const login = vi.fn(async () => session)
-    const progress: TotpRotationStep[] = []
-    const saveSecret = vi.fn(() => { events.push('save'); return newSecret })
-    await rotateTotpWithSessionReset({
-      totpSecret: oldSecret, stageSecret: vi.fn(), saveSecret, onStep: (step) => progress.push(step)
-    }, login)
-    expect(saveSecret).toHaveBeenCalledTimes(1)
-    expect(events.indexOf('save')).toBeLessThan(events.indexOf('/accounts/sessions'))
-    expect(session.api).toHaveBeenLastCalledWith('/accounts/sessions')
-    expect(session.api.mock.calls.some(([path]) => path === '/accounts/logout_all')).toBe(false)
-    expect(login).toHaveBeenCalledTimes(1)
-    expect(progress).toEqual(['login', 'rotate_totp', 'save_secret', 'logout_devices'])
-  })
-
-  it('also skips the session reset when resuming a saved secret with a single device', async () => {
-    const api = vi.fn(async () => ({ status: 200, json: { devices: [{}] } }))
-    const login = vi.fn(async () => ({ mfaVerified: true, api }))
+  it('promotes an already activated pending secret without rotating again', async () => {
+    const api = vi.fn()
+    const login = vi.fn(async (_secret: string) => ({ mfaVerified: true, api }))
     const stageSecret = vi.fn()
     const saveSecret = vi.fn(() => newSecret)
-    await rotateTotpWithSessionReset({ totpSecret: newSecret, secretSaved: true, stageSecret, saveSecret }, login)
-    expect(api).toHaveBeenCalledExactlyOnceWith('/accounts/sessions')
-    expect(login).toHaveBeenCalledTimes(1)
-    expect(stageSecret).not.toHaveBeenCalled()
-    expect(saveSecret).not.toHaveBeenCalled()
-  })
-
-  it.each([
-    { name: 'empty list', status: 200, json: { devices: [] } },
-    { name: 'missing list', status: 200, json: {} },
-    { name: 'invalid list', status: 200, json: { devices: {} } },
-    { name: 'invalid device', status: 200, json: { devices: [null] } },
-    { name: 'disabled manager', status: 200, json: { devices: [{}], show_session_manager: false } },
-    { name: 'HTTP failure', status: 403, json: { devices: [{}] } },
-    { name: 'network failure', status: 0, json: {} }
-  ])('retains logout and re-login for $name', async ({ status, json }) => {
-    const api = vi.fn(async (path: string) => {
-      if (path === '/accounts/sessions') {
-        if (!status) throw new Error('network unavailable')
-        return { status, json }
-      }
-      return { status: 204, json: {} }
-    })
-    const login = vi.fn(async () => ({ mfaVerified: true, api }))
-    await rotateTotpWithSessionReset({ totpSecret: newSecret, secretSaved: true, stageSecret: vi.fn(), saveSecret: vi.fn() }, login)
-    expect(api).toHaveBeenNthCalledWith(1, '/accounts/sessions')
-    expect(api).toHaveBeenNthCalledWith(2, '/accounts/logout_all', undefined, 'POST')
-    expect(login).toHaveBeenCalledTimes(2)
-  })
-
-  it.each([302, 401, 403, 500])('keeps the saved secret and stops before re-login when logout returns HTTP %s', async (status) => {
-    const session = rotationSession([], status)
-    const login = vi.fn(async () => session)
-    const stageSecret = vi.fn()
-    const saveSecret = vi.fn(() => newSecret)
-    const progress: TotpRotationStep[] = []
-    await expect(rotateTotpWithSessionReset({ totpSecret: oldSecret, stageSecret, saveSecret, onStep: (step) => progress.push(step) }, login))
-      .rejects.toMatchObject({ code: 'CHATGPT_LOGOUT_ALL_FAILED' })
-    expect(progress).toEqual(['login', 'rotate_totp', 'save_secret', 'logout_devices'])
-    expect(login).toHaveBeenCalledTimes(1)
-    expect(session.api).toHaveBeenLastCalledWith('/accounts/logout_all', undefined, 'POST')
-    expect(stageSecret).toHaveBeenCalledExactlyOnceWith(newSecret)
-    expect(saveSecret).toHaveBeenCalledTimes(1)
-  })
-
-  it('reports that the new secret was saved when the fresh login fails', async () => {
-    const login = vi.fn().mockResolvedValueOnce(rotationSession([], 204))
-      .mockRejectedValueOnce(new ManualActionRequiredError('需要邮箱验证', 'EMAIL_VERIFICATION_REQUIRED'))
-    const stageSecret = vi.fn()
-    const saveSecret = vi.fn(() => newSecret)
-    await expect(rotateTotpWithSessionReset({ totpSecret: oldSecret, stageSecret, saveSecret }, login))
-      .rejects.toMatchObject({ code: 'EMAIL_VERIFICATION_REQUIRED', message: expect.stringContaining('新 2FA 已保存') })
-    expect(login.mock.calls).toEqual([[oldSecret], [newSecret]])
-    expect(saveSecret).toHaveBeenCalledTimes(1)
-  })
-
-  it('saves an already activated pending secret before logout without rotating it again', async () => {
-    const staleApi = vi.fn(async () => ({ status: 200, json: {} }))
-    const freshApi = vi.fn()
-    const login = vi.fn().mockResolvedValueOnce({ mfaVerified: true, api: staleApi }).mockResolvedValueOnce({ mfaVerified: true, api: freshApi })
-    const stageSecret = vi.fn()
-    const saveSecret = vi.fn(() => newSecret)
-    await rotateTotpWithSessionReset({ totpSecret: oldSecret, pendingTotpSecret: newSecret, stageSecret, saveSecret }, login)
-    expect(login.mock.calls).toEqual([[newSecret], [newSecret]])
-    expect(staleApi).toHaveBeenNthCalledWith(1, '/accounts/sessions')
-    expect(staleApi).toHaveBeenNthCalledWith(2, '/accounts/logout_all', undefined, 'POST')
-    expect(freshApi).not.toHaveBeenCalled()
+    await rotateTotpWithLogin({ totpSecret: oldSecret, pendingTotpSecret: newSecret, stageSecret, saveSecret }, login)
+    expect(login.mock.calls).toEqual([[newSecret]])
+    expect(api).not.toHaveBeenCalled()
     expect(stageSecret).not.toHaveBeenCalled()
     expect(saveSecret).toHaveBeenCalledTimes(1)
   })
 
-  it('falls back from an inactive pending secret, rotates, and uses the newly saved secret for fresh login', async () => {
+  it('falls back to the old secret if the pending secret was not activated', async () => {
     const login = vi.fn().mockRejectedValueOnce(new ManualActionRequiredError('2FA 验证失败', 'MFA_VERIFICATION_FAILED'))
-      .mockResolvedValueOnce(rotationSession([])).mockResolvedValueOnce({ mfaVerified: true, api: vi.fn() })
+      .mockResolvedValueOnce(rotationSession([]))
     const stageSecret = vi.fn()
-    await rotateTotpWithSessionReset({ totpSecret: oldSecret, pendingTotpSecret: newSecret, stageSecret, saveSecret: () => newSecret }, login)
-    expect(login.mock.calls).toEqual([[newSecret], [oldSecret], [newSecret]])
+    await rotateTotpWithLogin({ totpSecret: oldSecret, pendingTotpSecret: newSecret, stageSecret, saveSecret: () => newSecret }, login)
+    expect(login.mock.calls).toEqual([[newSecret], [oldSecret]])
     expect(stageSecret).toHaveBeenCalledExactlyOnceWith(newSecret)
+  })
+
+  it('does not promote a pending secret based on password-only login', async () => {
+    const session = { ...rotationSession([]), mfaVerified: false }
+    const login = vi.fn(async () => session)
+    const stageSecret = vi.fn()
+    await rotateTotpWithLogin({ totpSecret: oldSecret, pendingTotpSecret: newSecret, stageSecret, saveSecret: () => newSecret }, login)
+    expect(stageSecret).toHaveBeenCalledExactlyOnceWith(newSecret)
+    expect(session.api).toHaveBeenCalledWith('/accounts/mfa/user/disable_in_house', { factor_id: 'old-factor' })
   })
 
   it('does not retry with another secret on a login security failure', async () => {
     const login = vi.fn().mockRejectedValue(new ManualActionRequiredError('安全验证', 'OPENAI_SECURITY_CHALLENGE'))
     const stageSecret = vi.fn()
     const saveSecret = vi.fn(() => newSecret)
-    await expect(rotateTotpWithSessionReset({ totpSecret: oldSecret, pendingTotpSecret: newSecret, stageSecret, saveSecret }, login))
+    await expect(rotateTotpWithLogin({ totpSecret: oldSecret, pendingTotpSecret: newSecret, stageSecret, saveSecret }, login))
       .rejects.toMatchObject({ code: 'OPENAI_SECURITY_CHALLENGE' })
     expect(login).toHaveBeenCalledTimes(1)
     expect(stageSecret).not.toHaveBeenCalled()
     expect(saveSecret).not.toHaveBeenCalled()
   })
 
-  it('resumes after a saved-secret checkpoint without enrolling or saving another secret', async () => {
-    const api = vi.fn(async () => ({ status: 200, json: {} }))
-    const login = vi.fn(async () => ({ mfaVerified: true, api }))
+  it('resumes a saved-secret checkpoint without logging in or enrolling again', async () => {
+    const login = vi.fn()
     const stageSecret = vi.fn()
     const saveSecret = vi.fn(() => newSecret)
-    await rotateTotpWithSessionReset({ totpSecret: newSecret, secretSaved: true, stageSecret, saveSecret }, login)
-    expect(login.mock.calls).toEqual([[newSecret], [newSecret]])
-    expect(api).toHaveBeenNthCalledWith(1, '/accounts/sessions')
-    expect(api).toHaveBeenNthCalledWith(2, '/accounts/logout_all', undefined, 'POST')
+    await rotateTotpWithLogin({ totpSecret: newSecret, secretSaved: true, stageSecret, saveSecret }, login)
+    expect(login).not.toHaveBeenCalled()
     expect(stageSecret).not.toHaveBeenCalled()
     expect(saveSecret).not.toHaveBeenCalled()
   })
 
-  it('does not log out when confirming or saving the new secret fails', async () => {
-    for (const failure of ['confirm', 'save']) {
+  it('keeps the staged secret and stops when activation or persistence fails', async () => {
+    for (const failure of ['activate', 'save']) {
       const session = rotationSession([])
       const originalApi = session.api.getMockImplementation()!
       session.api.mockImplementation(async (path: string) => {
-        if (failure === 'confirm' && path.endsWith('activate_enrollment')) return { status: 400, json: {} }
+        if (failure === 'activate' && path.endsWith('activate_enrollment')) return { status: 400, json: {} }
         return originalApi(path)
       })
       const login = vi.fn(async () => session)
       const saveSecret = vi.fn(() => { throw new Error('密钥保存失败') })
-      await expect(rotateTotpWithSessionReset({ totpSecret: oldSecret, stageSecret: vi.fn(), saveSecret }, login)).rejects.toThrow()
-      expect(session.api.mock.calls.some(([path]) => path === '/accounts/logout_all')).toBe(false)
+      await expect(rotateTotpWithLogin({ totpSecret: oldSecret, stageSecret: vi.fn(), saveSecret }, login)).rejects.toThrow()
       expect(saveSecret).toHaveBeenCalledTimes(failure === 'save' ? 1 : 0)
       expect(login).toHaveBeenCalledTimes(1)
+      expect(session.api.mock.calls.some(([path]) => ['/accounts/sessions', '/accounts/logout_all'].includes(path))).toBe(false)
     }
   })
 })
 
 describe('OpenAI 2FA rotation protocol', () => {
+  it('does not disable the existing factor if the recovery checkpoint cannot be saved', async () => {
+    const api = vi.fn(async () => ({ status: 200, json: { factors: { totp: [{ id: 'old-factor' }] } } }))
+    await expect(rotateTotpInAuthenticatedSession(api, vi.fn(), () => { throw new Error('checkpoint persistence failed') }))
+      .rejects.toThrow('checkpoint persistence failed')
+    expect(api).toHaveBeenCalledExactlyOnceWith('/accounts/mfa_info')
+  })
+
   it('stages the issued secret before activation and confirms the new factor', async () => {
     const secret = 'JBSWY3DPEHPK3PXPJBSWY3DP'
     const steps: string[] = []

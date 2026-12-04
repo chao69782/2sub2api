@@ -11,7 +11,7 @@
         v-if="mode === 'rotate_totp'"
         class="rounded-control border border-line-subtle bg-subtle/60 px-4 py-3 text-xs leading-5 text-ink-secondary"
       >
-        确认后将更换并保存新 2FA 密钥。仅有当前登录设备时直接按此配置授权并导入 Sub2API；存在多个设备或无法确认设备数量时，先退出所有设备并重新登录，再授权导入。
+        确认后将更换并保存新 2FA 密钥，再按此配置授权并导入 Sub2API。如更换中断，将保留恢复进度；已保存新密钥时直接继续导入。
       </div>
 
       <div>
