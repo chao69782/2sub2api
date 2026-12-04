@@ -3,6 +3,4 @@ dist/
 data/
 .env
 config.yaml
-secrets/*.txt
-!secrets/.gitkeep
 *.log

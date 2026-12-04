@@ -1,290 +1,187 @@
-# OpenAI Auth Workbench 启动与部署文档
+# Docker Compose 启动与部署
 
-本文档使用 `docker run` 部署，服务端口为 `1000`。删除或更新容器不会影响挂载在宿主机上的配置、密钥和 SQLite 数据。
+## 1. 准备源码
 
-## 1. 环境要求
+服务器安装 Docker Engine 和 Docker Compose 插件，并将项目放在 `/opt/openai-auth-workbench`。所有 Compose 命令均在项目根目录执行。生产环境拉取已发布镜像，当前版本为 `1.0.0`：
 
-- Linux 服务器和 Docker Engine。
-- 已运行且可被工作台容器访问的 Sub2API。
-- 服务器的 `1000` 端口可用。
-- 能够访问 GitHub、Docker Hub 和系统软件源，以便获取源码和构建基础镜像。
-
-## 2. 获取项目并准备目录
-
-```bash
-sudo git clone https://github.com/chao69782/2sub2api.git /opt/openai-auth-workbench
-cd /opt/openai-auth-workbench
-sudo mkdir -p data secrets
-sudo cp -n config.docker.example.yaml config.yaml
+```text
+crpi-no16jw5ywcx0jgxw.cn-beijing.personal.cr.aliyuncs.com/zhang1998/openai-auth-workbench:1.0.0
 ```
-
-如果目录已经存在，使用以下命令更新代码：
 
 ```bash
 cd /opt/openai-auth-workbench
-sudo git pull --ff-only
+docker compose version
+mkdir -p data
+cp -n config.example.yaml config.yaml
 ```
 
-## 3. 创建四个密钥文件
+## 2. 填写统一配置
 
-每个 `.txt` 文件只保存一个值。不要写变量名、不要加引号，也不要把四个值写到同一个文件中。
-
-目录结构：
-
-```text
-/opt/openai-auth-workbench/secrets/
-├── workbench_admin_password.txt
-├── app_master_key.txt
-├── app_session_secret.txt
-└── sub2api_admin_key.txt
-```
-
-`workbench_admin_password.txt` 的内容是自己设置的工作台登录密码，例如：
-
-```text
-MyStrongWorkbenchPassword_2026!
-```
-
-`sub2api_admin_key.txt` 的内容是从 Sub2API 后台取得的真实管理员密钥，例如：
-
-```text
-your-real-sub2api-admin-key
-```
-
-`app_master_key.txt` 和 `app_session_secret.txt` 不需要手工填写，使用下方的 `openssl` 命令随机生成。
-
-以下写法都是错误的，因为文件中包含了变量名或引号：
-
-```text
-WORKBENCH_ADMIN_PASSWORD=MyStrongWorkbenchPassword_2026!
-"MyStrongWorkbenchPassword_2026!"
-```
-
-推荐使用下面的命令创建，命令会保证文件中没有多余换行。工作台密码和 Sub2API 管理员密钥采用交互输入，避免把明文写入命令历史：
-
-```bash
-cd /opt/openai-auth-workbench
-
-read -rsp '工作台管理员密码: ' WORKBENCH_PASSWORD && echo
-printf '%s' "$WORKBENCH_PASSWORD" | sudo tee secrets/workbench_admin_password.txt >/dev/null
-unset WORKBENCH_PASSWORD
-
-read -rsp 'Sub2API 管理员密钥: ' SUB2API_ADMIN_KEY && echo
-printf '%s' "$SUB2API_ADMIN_KEY" | sudo tee secrets/sub2api_admin_key.txt >/dev/null
-unset SUB2API_ADMIN_KEY
-
-openssl rand -base64 32 | tr -d '\n' | sudo tee secrets/app_master_key.txt >/dev/null
-openssl rand -base64 48 | tr -d '\n' | sudo tee secrets/app_session_secret.txt >/dev/null
-```
-
-创建完成后可检查文件是否存在以及长度，不要使用 `cat` 在终端显示生产密钥：
-
-```bash
-ls -l secrets/*.txt
-wc -c secrets/*.txt
-```
-
-其中 `app_master_key.txt` 通常为 44 字节，`app_session_secret.txt` 通常为 64 字节；另外两个文件的长度取决于实际密码和管理员密钥。
-
-设置目录和文件权限：
-
-```bash
-sudo chown -R 1000:1000 data secrets config.yaml
-sudo chmod 700 data secrets
-sudo chmod 400 config.yaml secrets/*.txt
-```
-
-四个文件的作用：
-
-| 文件 | 内容 | 用途 |
-| --- | --- | --- |
-| `workbench_admin_password.txt` | 自己设置的工作台登录密码 | 使用 `admin` 登录管理页面 |
-| `sub2api_admin_key.txt` | Sub2API 后台已有的管理员密钥 | 调用 Sub2API 管理接口 |
-| `app_master_key.txt` | 随机生成的 Base64 主密钥 | 加密和解密账号密码、2FA 密钥 |
-| `app_session_secret.txt` | 随机生成的 Base64 会话密钥 | 保护管理员登录会话 |
-
-`app_master_key.txt` 在生产环境投入使用后不要重新生成，必须单独安全备份；否则已有账号密码和 2FA 密钥将无法解密。
-
-## 4. 检查 `config.yaml`
-
-四个密钥路径必须保持为容器内路径：
+编辑 `config.yaml`。全部密钥直接填写在 YAML 中，应用不再读取外部密钥文件。
 
 ```yaml
 auth:
   username: "admin"
-  password_file: "/run/secrets/workbench_admin_password"
+  password: "填写工作台登录密码"
   session_idle_minutes: 0
   session_absolute_hours: 0
+  max_failed_attempts: 5
+  lockout_minutes: 15
 
 security:
-  master_key_file: "/run/secrets/app_master_key"
-  session_secret_file: "/run/secrets/app_session_secret"
+  master_key: "填写32字节随机密钥的Base64编码"
+  session_secret: "填写48字节随机值的Base64编码"
 
 sub2api:
-  admin_key_file: "/run/secrets/sub2api_admin_key"
+  base_url: "http://host.docker.internal:8080/api/v1"
+  admin_key: "填写Sub2API后台取得的管理员密钥"
+  request_timeout_seconds: 30
 ```
 
-宿主机文件名带 `.txt`，但容器内目标文件名不带 `.txt`。不要在 `config.yaml` 中填写 `/opt/openai-auth-workbench/secrets/...`。
+上面只展示需要关注的部分，其余字段保留模板默认值。字符串建议使用引号；单引号字符串中的单引号写成两个单引号。
 
-根据 Sub2API 的部署位置设置 `sub2api.base_url`：
-
-```yaml
-# Sub2API 在同一台宿主机的 8080 端口
-base_url: "http://host.docker.internal:8080/api/v1"
-
-# 或使用可访问的 HTTPS 地址
-base_url: "https://sub2api.example.com/api/v1"
-```
-
-配置中的 `session_idle_minutes: 0` 和 `session_absolute_hours: 0` 表示管理员登录会话不自动过期。每次有效 API 请求都会续写持久化 Cookie，并升级旧版登录 Cookie，同一账号可在多台设备、多个地点同时保持登录。浏览器仍可能按自身策略清理 Cookie。已有部署修改这两项配置后，需要重新构建镜像并重启服务，保留原有 `data` 目录与 `app_session_secret.txt`；尚未丢失的 Cookie 会在访问页面时自动更新，已经丢失的 Cookie 需重新登录一次。刷新时网络或服务器错误会重试恢复会话，持续失败会显示重试提示。公网部署建议通过防火墙限制访问范围，并在反向代理启用 HTTPS。
-
-## 5. 从源码构建镜像
+生成主密钥和会话密钥，分别将输出填入 `security.master_key` 和 `security.session_secret`：
 
 ```bash
-cd /opt/openai-auth-workbench
-docker build -t openai-auth-workbench:1.0.0 .
+openssl rand -base64 32
+openssl rand -base64 48
 ```
 
-该命令只使用当前仓库源码构建本地镜像，不需要登录或拉取项目作者的私有镜像仓库。
+`security.master_key` 也支持 64 位十六进制编码。已有账号数据时，必须保留原主密钥。`auth.password` 和 `auth.password_hash` 必须二选一；使用哈希时，运行 `pnpm hash-password` 后将输出写入 `auth.password_hash` 并删除 `auth.password`。
 
-## 6. 使用 `docker run` 启动
+Windows 可使用以下脚本，直接生成完整配置：
+
+```powershell
+./scripts/init-config.ps1 -AdminPassword '你的登录密码' -Sub2APIAdminKey '你的管理员密钥'
+```
+
+脚本默认连接宿主机 Sub2API，支持 `-Sub2APIBaseUrl` 指定地址；已有 `config.yaml` 时拒绝覆盖。
+
+### 旧部署迁移
+
+升级前停止服务，将原有四个密钥文件的内容原样复制到以下字段：
+
+| 原用途 | 新字段 |
+| --- | --- |
+| 工作台登录密码 | `auth.password` |
+| 加密主密钥 | `security.master_key` |
+| 会话签名密钥 | `security.session_secret` |
+| Sub2API 管理员密钥 | `sub2api.admin_key` |
+
+删除旧的 `password_file`、`master_key_file`、`session_secret_file` 和 `admin_key_file` 字段，以及启动参数或 Compose 中的旧密钥挂载。若原来使用 `auth.password_hash`，保留该字段即可。
+
+确认新配置可启动后，删除原 `secrets` 目录。迁移应保留原密钥值，重新生成主密钥会导致现有账号凭据无法解密。会话密钥保持原值时，已有登录会话可继续使用。
+
+### 地址与会话
+
+Sub2API 在宿主机上时使用 `http://host.docker.internal:8080/api/v1`；同一 Docker 网络内可使用服务名，例如 `http://sub2api:8080/api/v1`。本地开发使用 `http://127.0.0.1:8080/api/v1`。
+
+`auth.session_idle_minutes: 0` 和 `auth.session_absolute_hours: 0` 表示登录会话不自动过期。每次有效 API 请求续写持久化 Cookie，同一账号可在多台设备保持登录。浏览器仍可能清理 Cookie，丢失后需要重新登录。
+
+使用 HTTPS 反向代理时，将 `server.trust_proxy` 与 `server.cookie_secure` 都改为 `true`。
+
+## 3. 设置权限
+
+容器使用 UID/GID `1000:1000` 运行：
 
 ```bash
-docker run -d \
-  --name openai-auth-workbench \
-  --restart unless-stopped \
-  -p 1000:1000 \
-  --shm-size=1g \
-  -v /opt/openai-auth-workbench/config.yaml:/app/config/config.yaml:ro \
-  -v /opt/openai-auth-workbench/data:/app/data \
-  -v /opt/openai-auth-workbench/secrets/workbench_admin_password.txt:/run/secrets/workbench_admin_password:ro \
-  -v /opt/openai-auth-workbench/secrets/app_master_key.txt:/run/secrets/app_master_key:ro \
-  -v /opt/openai-auth-workbench/secrets/app_session_secret.txt:/run/secrets/app_session_secret:ro \
-  -v /opt/openai-auth-workbench/secrets/sub2api_admin_key.txt:/run/secrets/sub2api_admin_key:ro \
-  openai-auth-workbench:1.0.0
+sudo chown -R 1000:1000 data config.yaml
+sudo chmod 700 data
+sudo chmod 400 config.yaml
 ```
 
-`--add-host` 用于让容器访问宿主机上的 Sub2API。即使当前使用远程 HTTPS 地址，保留此参数也不会影响运行。
+编辑配置时需要使用有权限的用户，例如 `sudoedit config.yaml`。`config.yaml` 已被 Git 和 Docker 构建上下文排除，真实密钥不会进入镜像。
 
-## 7. 验证启动结果
+## 4. 使用 Compose 拉取镜像并启动
+
+先登录镜像仓库，再拉取镜像并启动服务：
 
 ```bash
-docker ps --filter name=openai-auth-workbench
-docker logs --tail=100 openai-auth-workbench
-curl -fsS http://127.0.0.1:1000/health/live
-curl -fsS http://127.0.0.1:1000/health/ready
+docker compose config --quiet
+docker login crpi-no16jw5ywcx0jgxw.cn-beijing.personal.cr.aliyuncs.com
+docker compose pull workbench
+docker compose up -d --no-build --wait
 ```
 
-正常结果：
+`compose.yaml` 指定发布镜像，并定义自动重启、`1000:1000` 端口映射、健康检查和宿主机地址映射。它只挂载项目目录中的 `config.yaml` 和 `data`，重建容器后继续使用原配置与数据库。`--no-build` 使用拉取的镜像启动，`--wait` 等待服务通过健康检查后返回。
 
-```json
-{"status":"live"}
-{"status":"ready"}
-```
+### 从原有单容器部署切换
 
-浏览器访问：
-
-```text
-http://服务器IP:1000
-```
-
-默认用户名是 `admin`，密码是 `secrets/workbench_admin_password.txt` 中设置的值。
-
-## 8. 更新生产环境
-
-先备份数据和关键配置：
-
-```bash
-cd /opt/openai-auth-workbench
-sudo tar -czf "/root/openai-auth-workbench-$(date +%Y%m%d-%H%M%S).tar.gz" data config.yaml secrets
-```
-
-拉取最新源码、重新构建本地镜像并重建容器：
-
-```bash
-cd /opt/openai-auth-workbench
-sudo git pull --ff-only
-docker build -t openai-auth-workbench:1.0.0 .
-docker rm -f openai-auth-workbench 2>/dev/null || true
-```
-
-然后重新执行第 6 节的完整 `docker run` 命令。数据仍保留在 `/opt/openai-auth-workbench/data`。
-
-## 9. 停止与重新启动
-
-临时停止和启动：
+如果原来手动创建过名为 `openai-auth-workbench` 的容器，首次切换前停止并移除旧容器，避免容器名冲突：
 
 ```bash
 docker stop openai-auth-workbench
-docker start openai-auth-workbench
+docker rm openai-auth-workbench
+docker compose pull workbench
+docker compose up -d --no-build --wait
 ```
 
-删除容器但保留宿主机数据：
+切换前确认原来的 `config.yaml` 与 `data` 位于当前项目目录。此步骤只需在首次迁移时执行，后续使用第 6 节的 Compose 更新流程。
+
+## 5. 检查运行状态
 
 ```bash
-docker rm -f openai-auth-workbench
+docker compose ps
+docker compose logs --tail=100 workbench
+curl -f http://127.0.0.1:1000/health/ready
 ```
 
-## 10. 常见问题
+浏览器访问 `http://服务器IP:1000`，默认用户名为 `admin`，密码为 `auth.password` 的值。若配置了哈希，使用生成哈希时输入的原始密码。
 
-### 密钥文件不存在
+## 6. 使用 Compose 更新版本
 
-日志示例：
-
-```text
-Unable to read admin password from /run/secrets/workbench_admin_password: ENOENT
-```
-
-检查宿主机文件和容器挂载：
+同步最新 Compose 配置并先拉取镜像。拉取成功后停止服务、备份数据库和密钥配置，再启动新版本：
 
 ```bash
-ls -l /opt/openai-auth-workbench/secrets
-docker inspect openai-auth-workbench --format '{{json .Mounts}}'
+cd /opt/openai-auth-workbench
+git pull --ff-only
+docker compose pull workbench
+docker compose stop workbench
+sudo tar -czf "/root/openai-auth-workbench-$(date +%Y%m%d-%H%M%S).tar.gz" data config.yaml
+docker compose up -d --no-build --wait
+docker compose ps
+docker compose logs --tail=100 workbench
 ```
 
-正确映射必须是：
+`git pull --ff-only` 适用于通过 Git 获取的项目；使用源码压缩包部署时，先更新 `compose.yaml`，再执行拉取和后续步骤。切换版本时修改 `services.workbench.image` 中的版本标签；同一标签重新发布时也需要先执行 `pull`。更新时保留原 `data` 和 `config.yaml`，包括其中的主密钥与会话密钥。
 
-```text
-宿主机: /opt/openai-auth-workbench/secrets/workbench_admin_password.txt
-容器内: /run/secrets/workbench_admin_password
-```
-
-其它三个密钥文件遵循相同规则。
-
-### 无法访问 Sub2API
-
-如果 Sub2API 在宿主机，确认启动命令含有：
+已完成备份时，也可在更新 Compose 配置后直接拉取镜像并更新容器：
 
 ```bash
---add-host host.docker.internal:host-gateway
+docker compose pull workbench
+docker compose up -d --no-build --wait
 ```
 
-并确认 `config.yaml` 中地址使用 `host.docker.internal`，而不是容器内的 `127.0.0.1`。
-
-### 端口被占用
+### 日常启停与配置修改
 
 ```bash
-sudo ss -lntp | grep ':1000'
+# 临时停止与恢复现有容器
+docker compose stop workbench
+docker compose start workbench
+
+# 修改 config.yaml 后重启服务
+docker compose restart workbench
 ```
 
-应用容器内端口固定为 `1000`。如需更换外部端口，例如改为 `18000`，启动参数使用 `-p 18000:1000`。
+修改 `compose.yaml` 后运行 `docker compose up -d --no-build --wait` 应用变更。`restart` 适用于重新读取运行配置，版本更新需要先拉取镜像，再运行 `up` 更新容器。
 
-### 查看持续日志
+## 7. 常见问题
 
-```bash
-docker logs -f --tail=200 openai-auth-workbench
-```
+- **配置不存在或校验失败**：确认宿主机 `config.yaml` 是文件、容器可读，四项凭据均已填写，主密钥解码后为 32 字节。只有模板而未填写密钥时，服务会拒绝启动。
+- **无法访问 Sub2API**：检查 `sub2api.base_url` 与 `compose.yaml` 中的 `extra_hosts`，默认已配置 `host.docker.internal:host-gateway`。容器内的 `127.0.0.1` 指向容器自身。
+- **端口被占用**：使用 `sudo ss -lntp` 检查；在 `compose.yaml` 中将 `ports` 改为 `"18000:1000"`，再执行 `docker compose up -d --no-build --wait`，容器内端口仍为 `1000`。
+- **查看持续日志**：运行 `docker compose logs -f --tail=200 workbench`。
+- **启动等待失败**：运行 `docker compose ps -a` 和 `docker compose logs --tail=200 workbench` 查看健康状态及错误，修正配置后重新执行启动命令。
 
-## 11. 构建前验证源码
+## 8. 从源码构建与发布镜像
 
-在项目根目录执行：
+维护者在项目目录验证源码后，通过 Compose 构建并推送配置中的镜像标签。生产服务器使用前述拉取流程。
 
 ```bash
 pnpm install
 pnpm test
 pnpm typecheck
 pnpm build
-docker build -t openai-auth-workbench:1.0.0 .
+docker compose build workbench
+docker compose push workbench
 ```
-
-Docker 镜像不会包含 `secrets/*.txt` 或 `data` 目录中的运行数据。

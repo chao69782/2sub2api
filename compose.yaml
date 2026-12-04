@@ -1,5 +1,6 @@
 services:
   workbench:
+    image: crpi-no16jw5ywcx0jgxw.cn-beijing.personal.cr.aliyuncs.com/zhang1998/openai-auth-workbench:1.0.0
     build:
       context: .
     container_name: openai-auth-workbench
@@ -12,17 +13,9 @@ services:
     environment:
       APP_CONFIG_FILE: /app/config/config.yaml
       DATA_DIR: /app/data
-      CHROME_EXECUTABLE_PATH: /usr/bin/chromium-browser
-      AUTH_BROWSER_HEADLESS: "true"
-      AUTH_BROWSER_NO_SANDBOX: "true"
     volumes:
       - ./config.yaml:/app/config/config.yaml:ro
       - ./data:/app/data
-    secrets:
-      - workbench_admin_password
-      - app_master_key
-      - app_session_secret
-      - sub2api_admin_key
     extra_hosts:
       - "host.docker.internal:host-gateway"
     dns:
@@ -34,13 +27,3 @@ services:
       timeout: 5s
       retries: 3
       start_period: 20s
-
-secrets:
-  workbench_admin_password:
-    file: ./secrets/workbench_admin_password.txt
-  app_master_key:
-    file: ./secrets/app_master_key.txt
-  app_session_secret:
-    file: ./secrets/app_session_secret.txt
-  sub2api_admin_key:
-    file: ./secrets/sub2api_admin_key.txt

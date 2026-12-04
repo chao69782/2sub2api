@@ -17,59 +17,78 @@
 
 验证码、安全检查、邮箱验证和设备验证不会被绕过，检测到后账号会进入“需人工处理”状态。
 
-## Docker 部署
+## Docker Compose 部署
 
-生产环境在服务器上从源码构建镜像，再使用 `docker run` 启动；不需要登录或拉取项目作者的镜像仓库。服务端口固定为 `1000`。
+服务器需安装 Docker Engine 和 Docker Compose 插件（`docker compose`）。Compose 使用已发布的 `1.0.0` 镜像，镜像地址在 `compose.yaml` 的 `services.workbench.image` 中指定。
 
-启动前必须准备以下文件，宿主机文件带 `.txt`，挂载到容器后的密钥文件名不带 `.txt`：
+所有运行配置和密钥均保存在项目根目录的 `config.yaml`。首次部署复制模板并填写配置：
 
-```text
-/opt/openai-auth-workbench/config.yaml
-/opt/openai-auth-workbench/secrets/workbench_admin_password.txt
-/opt/openai-auth-workbench/secrets/app_master_key.txt
-/opt/openai-auth-workbench/secrets/app_session_secret.txt
-/opt/openai-auth-workbench/secrets/sub2api_admin_key.txt
+```bash
+cp config.example.yaml config.yaml
 ```
 
-每个 `.txt` 文件只写一个值，不写 `变量名=`，也不加引号。具体内容示例和安全生成命令见 [完整启动与部署文档](./DEPLOYMENT.md#3-创建四个密钥文件)。
+填写 `auth.password`、`security.master_key`、`security.session_secret` 和 `sub2api.admin_key`。主密钥与会话密钥分别可通过 `openssl rand -base64 32` 和 `openssl rand -base64 48` 生成。容器连接宿主机 Sub2API 时，将 `sub2api.base_url` 改为 `http://host.docker.internal:8080/api/v1`。
 
-在项目目录构建并启动：
+在项目目录拉取镜像并启动：
 
 ```bash
 cd /opt/openai-auth-workbench
-docker build -t openai-auth-workbench:1.0.0 .
-docker run -d \
-  --name openai-auth-workbench \
-  --restart unless-stopped \
-  -p 1000:1000 \
-  --shm-size=1g \
-  -v /opt/openai-auth-workbench/config.yaml:/app/config/config.yaml:ro \
-  -v /opt/openai-auth-workbench/data:/app/data \
-  -v /opt/openai-auth-workbench/secrets/workbench_admin_password.txt:/run/secrets/workbench_admin_password:ro \
-  -v /opt/openai-auth-workbench/secrets/app_master_key.txt:/run/secrets/app_master_key:ro \
-  -v /opt/openai-auth-workbench/secrets/app_session_secret.txt:/run/secrets/app_session_secret:ro \
-  -v /opt/openai-auth-workbench/secrets/sub2api_admin_key.txt:/run/secrets/sub2api_admin_key:ro \
-  openai-auth-workbench:1.0.0
+mkdir -p data
+sudo chown -R 1000:1000 data config.yaml
+sudo chmod 700 data
+sudo chmod 400 config.yaml
+docker login crpi-no16jw5ywcx0jgxw.cn-beijing.personal.cr.aliyuncs.com
+docker compose pull workbench
+docker compose up -d --no-build --wait
+docker compose ps
+docker compose logs --tail=100 workbench
 ```
 
-浏览器访问 `http://服务器IP:1000`，默认用户名为 `admin`。SQLite 数据保存在宿主机 `/opt/openai-auth-workbench/data`，删除或更新容器不会丢失账号数据。
+浏览器访问 `http://服务器IP:1000`，默认用户名为 `admin`，密码为 `auth.password` 的值。Compose 自动配置端口、健康检查和宿主机地址映射，SQLite 数据保存在宿主机 `data` 目录。
 
-管理员登录会话默认不设置空闲和绝对过期时间。每次有效 API 请求都会续写持久化 Cookie，并自动升级旧版登录 Cookie；同一账号可以在多台设备、多个地点同时保持登录。浏览器仍可能按自身策略清理 Cookie。主动退出登录、修改会话密钥或提升会话版本会使已有会话失效。
+在项目目录同步最新 Compose 配置、拉取镜像并更新容器：
 
-已有部署需将 `auth.session_idle_minutes` 和 `auth.session_absolute_hours` 都设为 `0`，重新构建镜像并重启服务。保留原有 `data` 目录和会话密钥；更新后访问页面即可续写尚未丢失的 Cookie，已经丢失的 Cookie 需重新登录一次。刷新页面时遇到网络或服务器错误会重试恢复会话，不会直接判定为退出登录。
+```bash
+git pull --ff-only
+docker compose pull workbench
+docker compose up -d --no-build --wait
+```
 
-首次部署、密钥生成、更新和故障排查参见 [完整启动与部署文档](./DEPLOYMENT.md)。
+Compose 会使用新镜像替换有变更的容器。切换版本时修改 `compose.yaml` 中的镜像标签；同一标签重新发布时也需要先执行 `pull`。更新时保留原 `config.yaml` 和 `data`；包含停机备份的完整更新流程见部署文档。仅修改 `config.yaml` 时使用 `docker compose restart workbench`。
+
+管理员会话默认不设置空闲和绝对过期时间。每次有效 API 请求都会续写持久化 Cookie；同一账号可在多台设备同时保持登录。浏览器仍可能清理 Cookie，主动退出登录、修改会话密钥或提升会话版本会使已有会话失效。刷新时遇到网络或服务器错误会重试恢复会话。
+
+首次部署、已有配置迁移、更新和故障排查参见 [完整启动与部署文档](./DEPLOYMENT.md)。
 
 ## 配置说明
 
-运行期配置位于 `config.yaml`。Sub2API 连接地址在 `sub2api.base_url` 中配置，修改后需要重启容器。扫描周期和导入模板也可以登录后在“设置”页面修改，页面保存值写入 SQLite 并优先于 YAML 默认值。Sub2API 管理员密钥只能通过 Secret 配置。
+`config.example.yaml` 是唯一配置模板；`config.yaml` 保存实际配置，已被 Git 和 Docker 构建上下文排除，镜像内只包含空密钥模板。
+
+| 字段 | 用途 |
+| --- | --- |
+| `auth.password` | 工作台登录密码 |
+| `auth.password_hash` | 可选的 Argon2 密码哈希，通过 `pnpm hash-password` 生成；与 `auth.password` 二选一 |
+| `security.master_key` | 32 字节加密主密钥，支持 Base64 或 64 位十六进制编码 |
+| `security.session_secret` | 管理员会话签名密钥 |
+| `sub2api.admin_key` | Sub2API 管理员密钥 |
+| `sub2api.base_url` | Sub2API 接口地址，修改后重启服务 |
+
+扫描周期和导入模板也可在“设置”页面修改，页面保存值写入 SQLite 并优先于 YAML 默认值。
 
 - `check_interval_minutes`：主动检测间隔，默认 5 分钟。每个周期同步 Sub2API 状态、检查令牌并测试账号；确认授权失效后自动创建重新授权任务。
 - `proxy_policy`：`auto` 自动选择、`direct` 不使用代理、`fixed` 固定代理。
 
-若通过 HTTPS 反向代理访问，请将 `server.trust_proxy` 和 `server.cookie_secure` 都改为 `true`。
+通过 HTTPS 反向代理访问时，将 `server.trust_proxy` 和 `server.cookie_secure` 都改为 `true`。
 
 ## 本地开发
+
+复制 `config.example.yaml` 为 `config.yaml`，填写四项凭据，并将 `sub2api.base_url` 设置为本机可访问的地址。Windows PowerShell 也可运行初始化脚本：
+
+```powershell
+./scripts/init-config.ps1 -AdminPassword '你的登录密码' -Sub2APIAdminKey '你的管理员密钥' -Sub2APIBaseUrl 'http://127.0.0.1:8080/api/v1'
+```
+
+脚本生成随机主密钥和会话密钥，直接写入 `config.yaml`；已有配置时拒绝覆盖。
 
 ```powershell
 pnpm install
@@ -78,8 +97,8 @@ pnpm typecheck
 pnpm dev
 ```
 
-前端开发服务器为 `http://localhost:5173`，后端为 `http://localhost:1000`。本地开发仍需准备可读取的配置与密钥文件。
+前端为 `http://localhost:5173`，后端为 `http://localhost:1000`。生产构建使用 `pnpm build`，再通过 `pnpm start` 启动。
 
 ## 备份
 
-停止容器后备份整个 `data` 目录，并单独安全备份 `secrets/app_master_key.txt`。缺少主密钥将无法解密已保存的账号密码和 2FA 密钥。
+停止服务后备份整个 `data` 目录和 `config.yaml`。已有数据库必须配套保留原来的 `security.master_key`，否则无法解密账号密码和 2FA 密钥；保留 `security.session_secret` 可维持已有登录会话。

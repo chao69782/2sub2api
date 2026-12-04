@@ -15,24 +15,24 @@ const configSchema = z.object({
   }),
   auth: z.object({
     username: z.string().min(3).max(64).regex(/^[A-Za-z0-9._-]+$/),
-    password_hash: z.string().optional(),
-    password_file: z.string().optional(),
+    password_hash: z.string().min(1).optional(),
+    password: z.string().min(1).optional(),
     session_idle_minutes: durationInt(0, 1440).default(0),
     session_absolute_hours: durationInt(0, 876000).default(0),
     max_failed_attempts: durationInt(1, 20).default(5),
     lockout_minutes: durationInt(1, 1440).default(15)
   }).superRefine((value, ctx) => {
-    if (Boolean(value.password_hash) === Boolean(value.password_file)) {
-      ctx.addIssue({ code: 'custom', message: 'auth.password_hash and auth.password_file must be configured exclusively' })
+    if (Boolean(value.password_hash) === Boolean(value.password)) {
+      ctx.addIssue({ code: 'custom', message: 'Configure exactly one of auth.password or auth.password_hash in config.yaml' })
     }
   }),
   security: z.object({
-    master_key_file: z.string().min(1),
-    session_secret_file: z.string().min(1)
+    master_key: z.string().trim().min(1),
+    session_secret: z.string().trim().min(1)
   }),
   sub2api: z.object({
     base_url: z.string().url(),
-    admin_key_file: z.string().min(1),
+    admin_key: z.string().trim().min(1),
     request_timeout_seconds: durationInt(3, 300).default(30)
   }),
   scheduler: z.object({
@@ -62,16 +62,6 @@ export type AppConfig = z.infer<typeof configSchema> & {
   sub2apiAdminKey: string
 }
 
-function readSecret(file: string, label: string): string {
-  try {
-    const value = fs.readFileSync(file, 'utf8').trim()
-    if (!value) throw new Error('file is empty')
-    return value
-  } catch (error) {
-    throw new Error(`Unable to read ${label} from ${file}: ${error instanceof Error ? error.message : String(error)}`)
-  }
-}
-
 function parseMasterKey(value: string): Buffer {
   const trimmed = value.trim()
   const key = /^[0-9a-f]{64}$/i.test(trimmed) ? Buffer.from(trimmed, 'hex') : Buffer.from(trimmed, 'base64')
@@ -83,15 +73,14 @@ export function loadConfig(): AppConfig {
   const configPath = path.resolve(process.env.APP_CONFIG_FILE ?? './config.yaml')
   const raw = YAML.parse(fs.readFileSync(configPath, 'utf8'))
   const parsed = configSchema.parse(raw)
-  const adminPassword = parsed.auth.password_file ? readSecret(parsed.auth.password_file, 'admin password') : null
   return {
     ...parsed,
     configPath,
     dataDir: path.resolve(process.env.DATA_DIR ?? './data'),
-    adminPassword,
-    masterKey: parseMasterKey(readSecret(parsed.security.master_key_file, 'master key')),
-    sessionSecret: readSecret(parsed.security.session_secret_file, 'session secret'),
-    sub2apiAdminKey: readSecret(parsed.sub2api.admin_key_file, 'Sub2API admin key')
+    adminPassword: parsed.auth.password ?? null,
+    masterKey: parseMasterKey(parsed.security.master_key),
+    sessionSecret: parsed.security.session_secret,
+    sub2apiAdminKey: parsed.sub2api.admin_key
   }
 }
 

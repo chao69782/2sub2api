@@ -7,9 +7,9 @@ function config(): AppConfig {
     configPath: 'test', dataDir: 'test', adminPassword: 'test', masterKey: Buffer.alloc(32),
     sessionSecret: 'session', sub2apiAdminKey: 'admin-key',
     server: { host: '127.0.0.1', port: 1000, trust_proxy: false, cookie_secure: false },
-    auth: { username: 'admin', password_file: 'test', session_idle_minutes: 30, session_absolute_hours: 12, max_failed_attempts: 5, lockout_minutes: 15 },
-    security: { master_key_file: 'test', session_secret_file: 'test' },
-    sub2api: { base_url: 'http://sub2api.test/api/v1', admin_key_file: 'test', request_timeout_seconds: 3 },
+    auth: { username: 'admin', password: 'test-password', session_idle_minutes: 30, session_absolute_hours: 12, max_failed_attempts: 5, lockout_minutes: 15 },
+    security: { master_key: Buffer.alloc(32, 4).toString('base64'), session_secret: 'a-session-cookie-secret-longer-than-32-characters' },
+    sub2api: { base_url: 'http://sub2api.test/api/v1', admin_key: 'admin-key', request_timeout_seconds: 3 },
     scheduler: { check_interval_minutes: 5 },
     import_defaults: { model_whitelist: [], model_mapping: {}, concurrency: 3, priority: 50, group_ids: [], load_factor: null, auto_pause_on_expired: true, proxy_policy: 'auto', fixed_proxy_id: null }
   }

@@ -1,12 +1,14 @@
 import fs from 'node:fs'
 import path from 'node:path'
+import YAML from 'yaml'
 import { chromium } from 'playwright-core'
 
 const baseUrl = process.env.QA_BASE_URL ?? 'http://127.0.0.1:1000'
-const password = process.env.QA_PASSWORD
+const config = YAML.parse(fs.readFileSync(process.env.APP_CONFIG_FILE ?? 'config.yaml', 'utf8'))
+const password = config.auth.password
 const executablePath = process.env.QA_BROWSER_PATH
 const outputDirectory = process.env.QA_SCREENSHOT_DIR
-if (!password || !executablePath || !outputDirectory) throw new Error('QA_PASSWORD, QA_BROWSER_PATH and QA_SCREENSHOT_DIR are required')
+if (!password || !executablePath || !outputDirectory) throw new Error('auth.password in config.yaml, QA_BROWSER_PATH and QA_SCREENSHOT_DIR are required')
 fs.mkdirSync(outputDirectory, { recursive: true })
 
 const browser = await chromium.launch({ executablePath, headless: true })
@@ -16,7 +18,7 @@ page.on('pageerror', (error) => failures.push(`page: ${error.message}`))
 
 await page.goto(baseUrl, { waitUntil: 'networkidle' })
 await page.screenshot({ path: path.join(outputDirectory, 'login-desktop.png'), fullPage: true })
-await page.getByLabel('账号').fill('admin')
+await page.getByLabel('账号').fill(config.auth.username)
 await page.getByLabel('密码').fill(password)
 await page.getByRole('button', { name: '登录' }).click()
 await page.waitForURL('**/accounts')

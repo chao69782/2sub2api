@@ -7,19 +7,22 @@ server:
 
 auth:
   username: "admin"
-  password_file: "/run/secrets/workbench_admin_password"
+  # 直接填写登录密码；也可改用 password_hash（通过 pnpm hash-password 生成），二选一。
+  password: ""
   session_idle_minutes: 0
   session_absolute_hours: 0
   max_failed_attempts: 5
   lockout_minutes: 15
 
 security:
-  master_key_file: "/run/secrets/app_master_key"
-  session_secret_file: "/run/secrets/app_session_secret"
+  # 32 字节随机密钥，使用 Base64 或 64 位十六进制编码；已有数据时必须保留原值。
+  master_key: ""
+  # 建议使用 48 字节随机值的 Base64 编码。
+  session_secret: ""
 
 sub2api:
-  base_url: "http://sub2api:8080/api/v1"
-  admin_key_file: "/run/secrets/sub2api_admin_key"
+  base_url: "http://127.0.0.1:8080/api/v1"
+  admin_key: ""
   request_timeout_seconds: 30
 
 scheduler:

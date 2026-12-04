@@ -4,4 +4,4 @@ data
 .git
 *.log
 design-system
-secrets
+config.yaml
