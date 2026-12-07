@@ -351,7 +351,9 @@ describe('account operations', () => {
     const remote = { id: 101, name: 'Scheduled', status: 'active', credentials: { email: account.email } }
     const setSchedulable = vi.spyOn(Sub2APIClient.prototype, 'setAccountSchedulable')
       .mockImplementation(async (_id, schedulable) => ({ ...remote, schedulable }))
-    return { app, db, headers, repository, account, remote, setSchedulable }
+    const clearTempUnschedulable = vi.spyOn(Sub2APIClient.prototype, 'clearAccountTempUnschedulable')
+      .mockResolvedValue({ message: 'Temp unschedulable cleared successfully' })
+    return { app, db, headers, repository, account, remote, setSchedulable, clearTempUnschedulable }
   }
 
   it('pauses and resumes remote scheduling, immediately updating the remaining-time estimate', async () => {
@@ -617,25 +619,49 @@ describe('account operations', () => {
     expect(retried.json().job.payload).toMatchObject({ recoveryRequired: true, secretSaved: false })
   })
 
-  it.each([true, false])('preserves manual pause=%s after reauthorization', async (paused) => {
+  it.each([
+    { paused: true, recoveryFails: false },
+    { paused: false, recoveryFails: false },
+    { paused: false, recoveryFails: true }
+  ])('clears temporary unschedulability after reauthorization and preserves manual pause: %j', async ({ paused, recoveryFails }) => {
     vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'setInterval', 'clearTimeout', 'clearInterval'] })
-    const { app, headers, repository, account, remote, setSchedulable } = await setup()
+    const { app, db, headers, repository, account, remote, setSchedulable, clearTempUnschedulable } = await setup()
     repository.setSchedulingPaused(account.id, paused)
-    repository.syncRemote(account.id, { id: remote.id, name: remote.name, schedulable: false })
-    vi.spyOn(Sub2APIClient.prototype, 'listOpenAIAccounts').mockResolvedValue({ items: [{ ...remote, schedulable: !paused }], total: 1 })
+    repository.markAuthorizationFailure(account.id, false, 'AUTH_EXPIRED', '授权已失效')
+    repository.syncRemote(account.id, { id: remote.id, name: remote.name, status: 'error', schedulable: false })
+    const remoteSnapshot = { ...remote, status: 'error', schedulable: false }
+    vi.spyOn(Sub2APIClient.prototype, 'listOpenAIAccounts').mockImplementation(async () => ({ items: [{ ...remoteSnapshot }], total: 1 }))
     vi.spyOn(Sub2APIClient.prototype, 'listProxies').mockResolvedValue([])
     vi.spyOn(Sub2APIClient.prototype, 'generateOpenAIAuthUrl').mockResolvedValue({ auth_url: 'https://auth.openai.com/authorize?state=test-state', session_id: 'test-session' })
     vi.spyOn(OpenAIAuthDriver.prototype, 'authorize').mockResolvedValue('http://localhost:1455/auth/callback?code=test-code&state=test-state')
     vi.spyOn(Sub2APIClient.prototype, 'exchangeCode').mockResolvedValue({ access_token: 'test-token' })
     vi.spyOn(Sub2APIClient.prototype, 'applyOAuthCredentials').mockResolvedValue(remote)
     vi.spyOn(Sub2APIClient.prototype, 'updateAccount').mockResolvedValue(remote)
-    vi.spyOn(Sub2APIClient.prototype, 'clearAccountError').mockResolvedValue(remote)
+    const clearError = vi.spyOn(Sub2APIClient.prototype, 'clearAccountError').mockImplementation(async () => {
+      remoteSnapshot.status = 'active'
+      return { ...remoteSnapshot }
+    })
+    setSchedulable.mockImplementation(async (_id, schedulable) => {
+      remoteSnapshot.schedulable = schedulable
+      return { ...remoteSnapshot }
+    })
+    if (recoveryFails) clearTempUnschedulable.mockRejectedValue(new Sub2APIError(502, 'TEMP_UNSCHEDULABLE_CLEAR_FAILED', '清除临时不可调度失败'))
     vi.spyOn(Sub2APIClient.prototype, 'queryAccountUsage').mockResolvedValue({ five_hour: { utilization: 20, remaining_seconds: 9_000 } })
     const queued = await app.inject({ method: 'POST', url: `/api/accounts/${account.id}/authorize/auto`, headers, payload: { accountName: remote.name } })
     expect(queued.statusCode).toBe(202)
     await vi.advanceTimersByTimeAsync(2_000)
+    expect(clearTempUnschedulable).toHaveBeenCalledWith(remote.id)
+    expect(clearError.mock.invocationCallOrder[0]).toBeLessThan(clearTempUnschedulable.mock.invocationCallOrder[0]!)
+    if (recoveryFails) {
+      expect(setSchedulable).not.toHaveBeenCalled()
+      expect(repository.get(account.id)).toMatchObject({ authStatus: 'reauth_required', sub2apiSchedulable: false, lastErrorCode: 'TEMP_UNSCHEDULABLE_CLEAR_FAILED' })
+      expect(new JobRepository(db).get(queued.json().job.id)?.status).not.toBe('completed')
+      return
+    }
     expect(setSchedulable).toHaveBeenLastCalledWith(101, !paused)
-    expect(repository.get(account.id)).toMatchObject({ schedulingPaused: paused, sub2apiSchedulable: !paused, lastAuthorizationStatus: 'completed' })
+    expect(clearTempUnschedulable.mock.invocationCallOrder[0]).toBeLessThan(setSchedulable.mock.invocationCallOrder[0]!)
+    expect(repository.get(account.id)).toMatchObject({ authStatus: 'authorized', healthStatus: 'healthy', schedulingPaused: paused, sub2apiSchedulable: !paused, lastAuthorizationStatus: 'completed' })
+    expect(repository.get(account.id)?.sub2apiStatus).not.toBe('error')
   })
 })
 

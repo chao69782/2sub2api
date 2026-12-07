@@ -145,6 +145,10 @@ export class Sub2APIClient {
     return this.request(`/admin/accounts/${accountId}/clear-error`, { method: 'POST', body: {} })
   }
 
+  clearAccountTempUnschedulable(accountId: number): Promise<{ message: string }> {
+    return this.request(`/admin/accounts/${accountId}/temp-unschedulable`, { method: 'DELETE' })
+  }
+
   deleteAccount(accountId: number): Promise<void> {
     return this.request(`/admin/accounts/${accountId}`, { method: 'DELETE' })
   }

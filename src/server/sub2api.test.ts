@@ -21,6 +21,17 @@ function response(data: unknown): Response {
 
 afterEach(() => vi.unstubAllGlobals())
 
+describe('Sub2API account recovery', () => {
+  it('clears temporary unschedulability through the dedicated DELETE endpoint', async () => {
+    const fetchMock = vi.fn(async () => response({ message: 'Temp unschedulable cleared successfully' }))
+    vi.stubGlobal('fetch', fetchMock)
+
+    await expect(new Sub2APIClient(config()).clearAccountTempUnschedulable(101))
+      .resolves.toEqual({ message: 'Temp unschedulable cleared successfully' })
+    expect(fetchMock).toHaveBeenCalledWith('http://sub2api.test/api/v1/admin/accounts/101/temp-unschedulable', expect.objectContaining({ method: 'DELETE' }))
+  })
+})
+
 describe('Sub2API proxy selection', () => {
   it('prefers least-used available proxy and then lowest latency', async () => {
     vi.stubGlobal('fetch', vi.fn(async () => response([

@@ -305,8 +305,10 @@ export async function buildApp(config: AppConfig, db: WorkbenchDatabase): Promis
       load_factor: defaults.loadFactor,
       auto_pause_on_expired: defaults.autoPauseOnExpired
     })
-    // Clear remote errors after reauthorization while preserving a manual pause.
+    // Error status and temporary unschedulability are separate remote states.
+    // Clear both after authorization while preserving a manual pause.
     await sub2api.clearAccountError(remote.id)
+    await sub2api.clearAccountTempUnschedulable(remote.id)
     const schedulable = !accounts.get(accountId)?.schedulingPaused
     remote = await sub2api.setAccountSchedulable(remote.id, schedulable)
     accounts.consumeOAuthSession(String(oauth.id))
